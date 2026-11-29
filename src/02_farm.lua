@@ -12,11 +12,67 @@ local function createFarm(Compat, State, Scanner)
     local lastSweepRemotePulse = 0
     local cleanTimestamps = {}
     local holdingMouse = false
+    local driveKeyDown = { W = false, A = false, S = false, D = false }
+    local vehStuckAnchorPos = nil
+    local vehStuckAnchorAt = 0
+    local vehReverseUntil = 0
 
     -- Spatial memory & active serpentine pass state
     local visitedTiles = {} -- [tileKey] = expireClock
     local activeQuad = nil
     local currentJob = nil  -- { tile = tile, waypoints = {Vector3}, wpIdx = int, startCan = number }
+
+    local VK_MAP = { W = 0x57, A = 0x41, S = 0x53, D = 0x44 }
+    local function setDriveKey(letter, down)
+        if driveKeyDown[letter] == down then return end
+        driveKeyDown[letter] = down
+        local vk = VK_MAP[letter]
+        local env = Compat.getEnv()
+        local kp = env and env.keypress or nil
+        local kr = env and env.keyrelease or nil
+        if down and type(kp) == "function" and vk then
+            pcall(kp, vk)
+        elseif not down and type(kr) == "function" and vk then
+            pcall(kr, vk)
+        else
+            pcall(function()
+                local vim = Compat.service("VirtualInputManager")
+                local kc = Enum and Enum.KeyCode and Enum.KeyCode[letter]
+                if vim and vim.SendKeyEvent and kc then
+                    vim:SendKeyEvent(down, kc, false, game)
+                end
+            end)
+        end
+    end
+
+    function F.releaseDriveKeys()
+        setDriveKey("W", false)
+        setDriveKey("A", false)
+        setDriveKey("S", false)
+        setDriveKey("D", false)
+    end
+
+    -- Pure math helper: computes (throttle, steer) from vehicle pos/lookVector -> targetPos
+    function F.computeVehicleSteer(rootPos, lookVec, targetPos)
+        local flatTo = Vector3.new(targetPos.X - rootPos.X, 0, targetPos.Z - rootPos.Z)
+        local dist = flatTo.Magnitude
+        if dist < 2.0 then
+            return 0, 0, dist
+        end
+        local fLook = Vector3.new(lookVec.X, 0, lookVec.Z)
+        if fLook.Magnitude < 1e-4 then
+            return 1, 0, dist
+        end
+        local uDir = flatTo.Unit
+        local uFwd = fLook.Unit
+        -- Right-handed yaw error: cross.Y = fwd.Z * target.X - fwd.X * target.Z (positive = steer left / A, negative = steer right / D; Roblox LookVector uses -Z forward)
+        local crossY = uFwd.X * uDir.Z - uFwd.Z * uDir.X
+        local dot = math.clamp(uFwd.X * uDir.X + uFwd.Z * uDir.Z, -1, 1)
+        local angle = math.atan2(crossY, dot)
+        local steer = math.clamp(angle / 0.65, -1, 1)
+        local throttle = (math.abs(angle) > 2.2) and -0.5 or 1
+        return throttle, steer, dist
+    end
 
     function F.resetVisited()
         table.clear(visitedTiles)
@@ -32,6 +88,7 @@ local function createFarm(Compat, State, Scanner)
     end
 
     function F.releaseHold()
+        F.releaseDriveKeys()
         if holdingMouse then
             holdingMouse = false
             if type(mouse1release) == "function" then
@@ -53,31 +110,28 @@ local function createFarm(Compat, State, Scanner)
         end)
     end
 
-    local function aimCameraAtDust(groundTarget)
-        if not groundTarget then return end
+    local function aimCameraAtDust(forwardDir, groundY)
         local lp = Compat.service("Players") and Compat.service("Players").LocalPlayer
         local ws = Compat.service("Workspace")
         local cam = ws and ws.CurrentCamera
         if not cam or not CFrame.lookAt then return end
         local aimMode = lp and lp:GetAttribute("AimMode")
         -- ClientSystems.Dust L1806 blocks sweeping whenever AimMode == "look" and AimOk == false!
+        -- Aim steadily 5.5 studs ahead on the ground (~40 deg pitch) so ALL brush sizes get AimOk=true without -89 deg flipping!
         if aimMode == "look" or aimMode == nil then
             local _, hrp = Scanner.getRootPart()
             if hrp then
                 local headOrigin = cam.CFrame.Position
-                local distFlat = (Vector3.new(groundTarget.X, headOrigin.Y, groundTarget.Z) - headOrigin).Magnitude
-                if distFlat > 10 then
-                    local dirFlat = (Vector3.new(groundTarget.X, headOrigin.Y, groundTarget.Z) - headOrigin).Unit
-                    groundTarget = Vector3.new(headOrigin.X, groundTarget.Y, headOrigin.Z) + dirFlat * 6.0
-                end
+                local fwd = (forwardDir and forwardDir.Magnitude > 0.05) and Vector3.new(forwardDir.X, 0, forwardDir.Z).Unit or Vector3.new(0, 0, -1)
+                local targetGround = Vector3.new(hrp.Position.X + fwd.X * 5.5, (groundY or hrp.Position.Y - 3) - 0.1, hrp.Position.Z + fwd.Z * 5.5)
                 pcall(function()
-                    cam.CFrame = CFrame.lookAt(headOrigin, groundTarget)
+                    cam.CFrame = CFrame.lookAt(headOrigin, targetGround)
                 end)
             end
         end
     end
 
-    local function syncHoldSweep(lookGroundPos)
+    local function syncHoldSweep(forwardDir, groundY)
         local lp = Compat.service("Players") and Compat.service("Players").LocalPlayer
         pcall(function()
             if lp and lp:GetAttribute("SweepReady") == true then
@@ -85,11 +139,9 @@ local function createFarm(Compat, State, Scanner)
                 lp:SetAttribute("SweepToggle", true)
             end
         end)
-        if lookGroundPos then
-            aimCameraAtDust(lookGroundPos)
+        if forwardDir then
+            aimCameraAtDust(forwardDir, groundY)
         end
-        -- Only avoid mouse1press if the cursor is unlocked (CursorFree == true) AND menu is open;
-        -- In Sweep The Moon's FirstPerson (CursorFree == false), mouse1press sweeps safely without clicking UI!
         local cursorFree = false
         pcall(function()
             cursorFree = lp and (lp:GetAttribute("CursorFree") == true) or false
@@ -232,13 +284,15 @@ local function createFarm(Compat, State, Scanner)
         return true
     end
 
-    -- Builds serpentine lawnmower waypoints across a tile's X/Z footprint
+    -- Builds serpentine lawnmower waypoints across a tile's X/Z footprint, scaled to active Brush Width
     local function buildTileWaypoints(tile)
         local cx, cz = tile.pos.X, tile.pos.Z
         local topY = tile.topY or tile.pos.Y
         local sx = math.clamp(tile.sizeX or 6, 3, 64)
         local sz = math.clamp(tile.sizeZ or 6, 3, 64)
-        local laneW = math.max(2.0, State.cfg.lane_width or 4.5)
+        local lp = Compat.service("Players") and Compat.service("Players").LocalPlayer
+        local broomW = lp and tonumber(lp:GetAttribute("BroomWidth")) or nil
+        local laneW = broomW and math.clamp(broomW * 0.85, 1.8, 5.2) or math.max(2.0, State.cfg.lane_width or 4.5)
 
         local waypoints = {}
         -- Small cell: 2-point sweep stroke through center so brush always translates across it!
@@ -619,21 +673,119 @@ local function createFarm(Compat, State, Scanner)
         Scanner.refreshStats(false)
         F.updateTelemetry()
 
-        -- Never fight ClientSystems.Vehicles while player is manually driving!
-        if Scanner.getCurrentVehicleSeat() then
-            F.releaseHold()
-            Compat.setStatus(State, "[CAR] Manual drive (exit to AutoSweep)")
+        -- Vehicle AutoFarm (drives autonomously with calibrated speed/accel/turn, unloads at Bay, 0 ejects!)
+        local activeSeat = Scanner.getCurrentVehicleSeat()
+        if activeSeat then
+            F.releaseHold() -- never hold LMB while driving
+            if not State.cfg.farm_use_vehicle then
+                F.releaseDriveKeys()
+                Compat.setStatus(State, "[CAR] Manual drive (AutoFarm Vehicle OFF)")
+                return
+            end
+            local vehModel = activeSeat.Parent
+            local root = (vehModel and vehModel:IsA("Model") and vehModel.PrimaryPart) or activeSeat
+            local needUnload = (State.cfg.auto_deposit or master) and (
+                (vehModel and vehModel:GetAttribute("VehicleFull") == true)
+                or State.stats.canisterPct >= (State.cfg.deposit_pct or 92)
+            )
+            local bayNum = vehModel and tonumber(vehModel:GetAttribute("Bay")) or nil
+
+            if needUnload then
+                local zone = (bayNum and Scanner.bays[bayNum] and Scanner.bays[bayNum].unloadZone) or nil
+                if not zone and #Scanner.vehicleUploads > 0 then
+                    zone = Scanner.vehicleUploads[1].part
+                end
+                if zone and zone.Parent then
+                    local throttle, steer, dist = F.computeVehicleSteer(root.Position, root.CFrame.LookVector, zone.Position)
+                    if dist <= 10 then
+                        F.releaseDriveKeys()
+                        Compat.setStatus(State, string.format("[CAR] Unloading Bay%s (%.0f%%)...", tostring(bayNum or ""), State.stats.canisterPct))
+                    else
+                        setDriveKey("W", throttle > 0)
+                        setDriveKey("S", throttle < 0)
+                        setDriveKey("A", steer > 0.14)
+                        setDriveKey("D", steer < -0.14)
+                        Compat.setStatus(State, string.format("[CAR] Driving -> Bay%s Unload (%.0fst)", tostring(bayNum or ""), dist))
+                    end
+                else
+                    F.releaseDriveKeys()
+                    Compat.setStatus(State, "[CAR] Full — Bay UnloadZone not found")
+                end
+                return
+            end
+
+            -- Auto-drive toward nearest active DustWedge/DustRect target
+            local targetTile = pickNextTile()
+            if not targetTile then
+                Scanner.scanWorkspace(false)
+                targetTile = pickNextTile()
+            end
+            if not targetTile then
+                F.releaseDriveKeys()
+                Compat.setStatus(State, "[CAR] Scanning active dust...")
+                return
+            end
+
+            -- Check stuck recovery (if < 1.5 studs moved in 2.2s while driving)
+            if not vehStuckAnchorPos or (root.Position - vehStuckAnchorPos).Magnitude > 1.8 then
+                vehStuckAnchorPos = root.Position
+                vehStuckAnchorAt = now
+            elseif (now - vehStuckAnchorAt) > 2.2 then
+                vehReverseUntil = now + 0.65
+                vehStuckAnchorAt = now
+            end
+
+            if now < vehReverseUntil then
+                setDriveKey("W", false)
+                setDriveKey("S", true)
+                setDriveKey("A", true)
+                setDriveKey("D", false)
+                Compat.setStatus(State, "[CAR] Reversing / unstuck...")
+                return
+            end
+
+            local throttle, steer, dist = F.computeVehicleSteer(root.Position, root.CFrame.LookVector, targetTile.pos)
+            setDriveKey("W", throttle > 0)
+            setDriveKey("S", throttle < 0)
+            setDriveKey("A", steer > 0.14)
+            setDriveKey("D", steer < -0.14)
+            Compat.setStatus(State, string.format("[CAR] Sweeping %s (%.0fst)", targetTile.quad, dist))
+            if dist <= 12 then
+                local k = targetTile.key or tostring(targetTile.part)
+                visitedTiles[k] = now + 10
+            end
             return
+        else
+            F.releaseDriveKeys()
+            -- Optional Auto-Enter unlocked Bay Vehicle on foot when farm_use_vehicle & auto_enter_vehicle are ON
+            if (State.cfg.auto_enter_vehicle) and State.cfg.farm_use_vehicle then
+                local ws = Compat.service("Workspace")
+                local vf = ws and ws:FindFirstChild("Vehicles")
+                if vf then
+                    for _, vm in ipairs(vf:GetChildren()) do
+                        local ds = vm:FindFirstChild("DriverSeat")
+                        if ds and ds:IsA("VehicleSeat") and not ds.Occupant then
+                            local _, hrp0, hum0 = Scanner.getRootPart()
+                            if hrp0 and hum0 then
+                                F.releaseHold()
+                                hrp0.CFrame = ds.CFrame * CFrame.new(0, 2, 0)
+                                pcall(function() ds:Sit(hum0) end)
+                                return
+                            end
+                        end
+                    end
+                end
+            end
         end
 
-        -- Deposit check -> Sell @ IntakePad -> Upgrade -> Return
+        -- Deposit check -> Sell @ IntakePad -> Sequential Upgrade -> Return
         local shouldDeposit = (State.cfg.auto_deposit or master)
             and State.stats.canisterPct >= (State.cfg.deposit_pct or 92)
             and (os.clock() - lastDepositAt) >= 1.5
         if shouldDeposit then
             F.forceDepositNow()
             if (master or State.cfg.auto_upgrade) and Shop then
-                Compat.setStatus(State, "[FSM] Buying Upgrades...")
+                Compat.setStatus(State, "[FSM] Upgrading (Sequential)...")
                 pcall(Shop.buyUpgradesStep)
             end
             return
@@ -652,7 +804,7 @@ local function createFarm(Compat, State, Scanner)
 
         local mode = State.cfg.sweep_mode
         if mode == "Radius Aura" then
-            syncHoldSweep(hrp.Position + hrp.CFrame.LookVector * 4)
+            syncHoldSweep(hrp.CFrame.LookVector, hrp.Position.Y - 3)
             Compat.setStatus(State, "Aura sweeping nearby dust")
             touchTilesNear(hrp.Position, State.cfg.aura_radius or 36)
             pulseSweepRemote(hrp.Position, hrp.Position + hrp.CFrame.LookVector * 4, nil)
@@ -665,7 +817,7 @@ local function createFarm(Compat, State, Scanner)
         if currentJob and (not currentJob.tile or isTileExplicitlyClean(currentJob.tile) or currentJob.wpIdx > #currentJob.waypoints) then
             if currentJob.tile then
                 local k = currentJob.tile.key or tostring(currentJob.tile.part)
-                visitedTiles[k] = now + 180
+                visitedTiles[k] = now + 15
                 recordCleanedTile()
             end
             currentJob = nil
@@ -710,8 +862,8 @@ local function createFarm(Compat, State, Scanner)
         local glideSpeed = math.max(35, State.cfg.glide_speed or 115)
         local maxStep = math.min(glideSpeed * dt, 10)
 
-        -- If far away (>22 studs), RELEASE sweep, warp cleanly to start of patch, wait 1 beat so u301 anchors, then sweep!
-        if currentJob.wpIdx == 1 and dist > 22 then
+        -- Only release & warp across genuine gaps (> 45 studs) so Brush stays held smoothly across neighboring wedges!
+        if currentJob.wpIdx == 1 and dist > 45 then
             F.releaseHold()
             local lookInit = wps[2] or (wp + Vector3.new(1, 0, 0) * 4)
             placeAtGround(wp, lookInit, false)
@@ -720,9 +872,10 @@ local function createFarm(Compat, State, Scanner)
             return
         end
 
-        -- Engage brush & aim downward at the dust waypoint
+        -- Engage brush & aim 5.5 studs ahead along movement direction (works smoothly for ALL brushes 0.3..5.7w!)
         local gyAim = Scanner.getGroundY(wp.X, wp.Z, wp.Y)
-        syncHoldSweep(Vector3.new(wp.X, gyAim, wp.Z))
+        local travelDir = dist > 0.05 and delta.Unit or hrp.CFrame.LookVector
+        syncHoldSweep(travelDir, gyAim)
 
         if mode == "Smart MoveTo" and hum then
             if hum.WalkSpeed < glideSpeed then
@@ -764,7 +917,7 @@ local function createFarm(Compat, State, Scanner)
             and State.stats.canisterPct < 98
             and State.stats.canisterCur <= currentJob.startCan then
             local k = tile.key or tostring(tile.part)
-            visitedTiles[k] = now + 240
+            visitedTiles[k] = now + 20
             currentJob = nil
         end
     end

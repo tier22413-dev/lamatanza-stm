@@ -408,13 +408,17 @@ function M.defaultConfig()
         auto_empty_docks  = false,
         dock_interval_s   = 5.0,
 
-        -- Auto Upgrades & Shop
+        -- Auto Upgrades & Shop (Sequential Logical Progression)
         auto_upgrade      = false,
         free_upgrades_1st = true,
-        upgrade_priority  = "Balanced",      -- "Balanced" | "Income First" | "Sweep Speed" | "Capacity First"
+        upgrade_priority  = "Income First",  -- "Balanced" | "Income First" | "Sweep Speed" | "Capacity First"
         upgrade_canister  = true,
-        upgrade_speed     = true,
-        auto_buy_brushes  = false,
+        upgrade_speed     = false,           -- Ignore WalkSpeed computer upgrades (script already boosts WalkSpeed)
+        auto_buy_brushes  = true,
+        auto_buy_vehicles = false,
+        sequential_prog   = true,
+        farm_use_vehicle  = true,
+        auto_enter_vehicle = false,
         cash_reserve      = 0,
         upgrade_interval  = 2.0,
 

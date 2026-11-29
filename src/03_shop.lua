@@ -1,5 +1,5 @@
 --!nonstrict
--- 03_shop.lua - Smart Auto Upgrades, Free-First Priority, Brushes & Lobby Class Roll
+-- 03_shop.lua - Sequential Progression (Bag/Money Computer Upgrades -> Brushes -> Bay Vehicles)
 -- Brand: LA MATANZA // dev h4h4hh4h4hh4
 
 local function createShop(Compat, State, Scanner)
@@ -7,10 +7,10 @@ local function createShop(Compat, State, Scanner)
     local Sh = {}
 
     local priorityTables = {
-        ["Balanced"]       = { "payout", "tile", "width", "power", "canister", "speed", "brush" },
-        ["Income First"]   = { "payout", "tile", "bonus", "width", "power", "canister", "speed" },
-        ["Sweep Speed"]    = { "width", "power", "brush", "speed", "payout", "canister" },
-        ["Capacity First"] = { "canister", "capacity", "tank", "payout", "width", "speed" },
+        ["Balanced"]       = { "payout", "cellbonus", "tile", "canister", "headwidth", "headpower", "brush" },
+        ["Income First"]   = { "cellbonus", "payout", "tile", "bonus", "canister", "brush", "headwidth" },
+        ["Sweep Speed"]    = { "brush", "headwidth", "headpower", "canister", "payout", "cellbonus" },
+        ["Capacity First"] = { "canister", "capacity", "tank", "payout", "cellbonus", "brush", "headwidth" },
     }
 
     local function extractCostFromContainer(container)
@@ -47,10 +47,10 @@ local function createShop(Compat, State, Scanner)
         if not State.cfg.upgrade_canister and (string.find(textLower, "canister", 1, true) or string.find(textLower, "capacity", 1, true) or string.find(textLower, "tank", 1, true)) then
             return false
         end
-        if not State.cfg.upgrade_speed and string.find(textLower, "speed", 1, true) then
+        if not State.cfg.upgrade_speed and (string.find(textLower, "walkspeed", 1, true) or string.find(textLower, "speed", 1, true)) then
             return false
         end
-        if not State.cfg.auto_buy_brushes and (string.find(textLower, "brush", 1, true) or string.find(textLower, "toothbrush", 1, true) or string.find(textLower, "scrubber", 1, true) or string.find(textLower, "rover", 1, true)) then
+        if not State.cfg.auto_buy_brushes and (string.find(textLower, "brush", 1, true) or string.find(textLower, "toothbrush", 1, true) or string.find(textLower, "scrubber", 1, true)) then
             return false
         end
         return true
@@ -69,6 +69,223 @@ local function createShop(Compat, State, Scanner)
 
     local function triggerGuiButton(btn)
         return Compat.activateButton(btn)
+    end
+
+    -- Evaluates ReplicatedStorage.StatSheets & BayViews to pick the single smartest next sequential step!
+    function Sh.getSequentialCandidates()
+        Scanner.refreshStats(false)
+        local sheet = Scanner.readStatSheet()
+        local bays = Scanner.readBayViews()
+        local avail = math.max(0, (State.stats.cash or 0) - (State.cfg.cash_reserve or 0))
+        local list = {}
+
+        local brushLv = sheet.brush and sheet.brush.level or 0
+        local canLv   = sheet.canister and sheet.canister.level or 0
+
+        for key, info in pairs(sheet) do
+            local lk = string.lower(key)
+            if info.level < info.maxLevel and type(info.price) == "number" then
+                local skip = false
+                if lk == "walkspeed" and not State.cfg.upgrade_speed then
+                    skip = true
+                elseif lk == "canister" and not State.cfg.upgrade_canister then
+                    skip = true
+                elseif lk == "brush" and not State.cfg.auto_buy_brushes then
+                    skip = true
+                elseif lk == "headpower" and State.cfg.upgrade_priority ~= "Sweep Speed" and info.price >= 200 and canLv < 4 then
+                    -- Focus money & bag first unless user explicitly chose Sweep Speed
+                    skip = false
+                end
+
+                if not skip then
+                    local price = info.price
+                    local score = 500
+                    if price == 0 and State.cfg.free_upgrades_1st then
+                        score = 10000
+                    elseif lk == "brush" then
+                        -- Sequential: prioritize Scrubber ($1), Dustpan ($30), Broom ($50), Large ($80), T-Bar ($120)
+                        score = 920 - price * 0.08
+                    elseif lk == "canister" then
+                        -- Bag capacity ("mochila"): crucial alongside brushes
+                        score = (canLv < 3 and 900 or 860) - price * 0.06
+                    elseif lk == "cellbonus" then
+                        -- Extra cash per cleaned tile ("dinero")
+                        score = 840 - price * 0.04
+                    elseif lk == "payout" then
+                        -- +10%/lvl cash per kg sold ("dinero")
+                        score = 830 - price * 0.03
+                    elseif lk == "headwidth" then
+                        score = 720 - price * 0.05
+                    elseif lk == "headpower" then
+                        score = (State.cfg.upgrade_priority == "Sweep Speed") and (870 - price * 0.05) or (620 - price * 0.05)
+                    end
+                    table.insert(list, {
+                        key = key,
+                        label = (lk == "brush") and ("Brush: " .. info.label) or (info.label .. " Lv." .. (info.level + 1)),
+                        screen = info.screen,
+                        price = price,
+                        affordable = (price == 0 or price <= avail),
+                        level = info.level,
+                        maxLevel = info.maxLevel,
+                        score = score,
+                    })
+                end
+            end
+        end
+
+        -- Sequential Vehicle progression (after early brush/canister are solid, or whenever enabled)
+        if (State.cfg.auto_buy_vehicles or State.cfg.auto_100_moon) and next(bays) ~= nil then
+            local bestBay = nil
+            for idx = 1, 4 do
+                local b = bays[idx]
+                if b and not b.maxed and b.remaining > 0 then
+                    if not bestBay or b.tier < bestBay.tier or (b.tier == bestBay.tier and b.remaining < bestBay.remaining) then
+                        bestBay = b
+                    end
+                end
+            end
+            if bestBay then
+                -- Unlock Bay 1 after getting at least Dustpan/Broom + Canister Lv2, or whenever T-Bar is owned
+                local readyForVeh = (brushLv >= 2 and canLv >= 2) or (brushLv >= 5) or (avail >= bestBay.remaining and not State.cfg.sequential_prog)
+                local vehScore = readyForVeh and (850 - bestBay.remaining * 0.02) or 450
+                table.insert(list, {
+                    key = "bay_" .. bestBay.index,
+                    bayIdx = bestBay.index,
+                    label = "Bay" .. bestBay.index .. ": " .. (bestBay.nextLabel ~= "" and bestBay.nextLabel or "Vehicle"),
+                    screen = "bay",
+                    price = bestBay.remaining,
+                    affordable = (bestBay.remaining <= avail),
+                    level = bestBay.tier,
+                    maxLevel = 5,
+                    score = vehScore,
+                })
+            end
+        end
+
+        table.sort(list, function(a, b)
+            if a.score ~= b.score then return a.score > b.score end
+            return a.price < b.price
+        end)
+        return list
+    end
+
+    function Sh.getNextPlanText()
+        local list = Sh.getSequentialCandidates()
+        if #list == 0 then
+            return "All key upgrades maxed"
+        end
+        local top = list[1]
+        return string.format("%s ($%d)%s", top.label, top.price, top.affordable and " [BUY!]" or "")
+    end
+
+    local function stepToPartAndOpen(targetObj, openAttrName)
+        if not targetObj or not targetObj.part or not targetObj.part.Parent then return false end
+        local lp = Players and Players.LocalPlayer
+        local _, hrp = Scanner.getRootPart()
+        if not hrp or Scanner.getCurrentVehicleSeat() then return false end
+        if openAttrName and lp and lp:GetAttribute(openAttrName) == true then
+            return true
+        end
+
+        local p = targetObj.part.Position
+        local standPos = Vector3.new(p.X, p.Y + Scanner.getStandingHeight(), p.Z)
+        hrp.CFrame = CFrame.new(standPos)
+        pcall(function() hrp.AssemblyLinearVelocity = Vector3.zero end)
+        Compat.fireTouch(hrp, targetObj.part)
+        if targetObj.prompt then Compat.firePrompt(targetObj.prompt) end
+        if targetObj.click then Compat.fireClick(targetObj.click) end
+
+        if not openAttrName or not lp then return true end
+        local t0 = os.clock()
+        while (os.clock() - t0) < 0.6 and State.running do
+            if lp:GetAttribute(openAttrName) == true then
+                return true
+            end
+            if targetObj.prompt then Compat.firePrompt(targetObj.prompt) end
+            task.wait(0.08)
+        end
+        return lp:GetAttribute(openAttrName) == true
+    end
+
+    local function closeActiveGameScreen()
+        local lp = Players and Players.LocalPlayer
+        local pg = Compat.getPlayerGui(lp)
+        if not pg then return end
+        for _, gui in ipairs(pg:GetChildren()) do
+            if gui:IsA("ScreenGui") and gui.Name ~= "LaMatanzaSTM" and gui.Name ~= "AutoSweep" then
+                for _, d in ipairs(gui:GetDescendants()) do
+                    if d:IsA("TextButton") then
+                        local ln = string.lower(d.Name)
+                        local lt = string.lower(d.Text or "")
+                        if ln == "close" or ln == "closebtn" or lt == "x" or lt == "close" then
+                            pcall(triggerGuiButton, d)
+                            return
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    local function buyViaUpgradesGui(targetKey)
+        local lp = Players and Players.LocalPlayer
+        local pg = Compat.getPlayerGui(lp)
+        if not pg then return false end
+        local ownGui = pg:FindFirstChild("LaMatanzaSTM")
+        local nodeBtn, buyBtn = nil, nil
+        local prefix = "node_" .. string.lower(targetKey) .. ":"
+        for _, desc in ipairs(pg:GetDescendants()) do
+            if desc.Parent and (not ownGui or not desc:IsDescendantOf(ownGui)) then
+                if desc:IsA("Frame") and string.sub(string.lower(desc.Name), 1, #prefix) == prefix then
+                    local nextRing = desc:FindFirstChild("NextRing")
+                    if not nextRing or nextRing.Visible then
+                        nodeBtn = desc:FindFirstChildWhichIsA("TextButton", true) or desc:FindFirstChildWhichIsA("ImageButton", true)
+                    end
+                elseif desc:IsA("TextButton") and (string.lower(desc.Name) == "buy" or string.lower(desc.Text or "") == "buy") then
+                    if desc.Visible then
+                        buyBtn = desc
+                    end
+                end
+            end
+        end
+        if nodeBtn then
+            triggerGuiButton(nodeBtn)
+            task.wait(0.06)
+            if not buyBtn then
+                -- Re-scan once in case Buy became visible after selecting node
+                for _, desc in ipairs(pg:GetDescendants()) do
+                    if desc:IsA("TextButton") and (string.lower(desc.Name) == "buy" or string.lower(desc.Text or "") == "buy") and desc.Visible then
+                        buyBtn = desc
+                        break
+                    end
+                end
+            end
+            if buyBtn then
+                return triggerGuiButton(buyBtn)
+            end
+        end
+        return false
+    end
+
+    local function buyViaSimpleButtonGui(matchTexts)
+        local lp = Players and Players.LocalPlayer
+        local pg = Compat.getPlayerGui(lp)
+        if not pg then return false end
+        local ownGui = pg:FindFirstChild("LaMatanzaSTM")
+        for _, desc in ipairs(pg:GetDescendants()) do
+            if desc.Parent and desc:IsA("TextButton") and desc.Visible and (not ownGui or not desc:IsDescendantOf(ownGui)) then
+                local ln = string.lower(desc.Name or "")
+                local lt = string.lower(desc.Text or "")
+                for _, m in ipairs(matchTexts) do
+                    if ln == m or string.find(lt, m, 1, true) then
+                        if triggerGuiButton(desc) then
+                            return true
+                        end
+                    end
+                end
+            end
+        end
+        return false
     end
 
     function Sh.openNearestShop()
@@ -102,15 +319,138 @@ local function createShop(Compat, State, Scanner)
         return true
     end
 
+    function Sh.buyNextBrushNow()
+        local _, hrp, hum = Scanner.getRootPart()
+        if not hrp or Scanner.getCurrentVehicleSeat() then return false end
+        if not Scanner.toolRack then Scanner.scanWorkspace(false) end
+        local sheet = Scanner.readStatSheet()
+        if not sheet.brush or sheet.brush.level >= sheet.brush.maxLevel then return false end
+        local avail = math.max(0, (State.stats.cash or 0) - (State.cfg.cash_reserve or 0))
+        if (sheet.brush.price or 0) > avail then return false end
+
+        local saved = hrp.CFrame
+        local prevLv = sheet.brush.level
+        if stepToPartAndOpen(Scanner.toolRack, "ToolShopViewOpen") then
+            buyViaSimpleButtonGui({ "buy" })
+            task.wait(0.15)
+            closeActiveGameScreen()
+        end
+        hrp.CFrame = saved
+        local after = Scanner.readStatSheet()
+        if after.brush and after.brush.level > prevLv then
+            State.stats.upgradesCount = State.stats.upgradesCount + 1
+            local bestTool = Scanner.findBestBrushTool()
+            if bestTool and hum then pcall(function() hum:EquipTool(bestTool) end) end
+            Compat.setStatus(State, "Bought Brush: " .. tostring(sheet.brush.label))
+            return true
+        end
+        return false
+    end
+
+    function Sh.buyNextVehicleBayNow(specificBayIdx)
+        local _, hrp = Scanner.getRootPart()
+        if not hrp or Scanner.getCurrentVehicleSeat() then return false end
+        if next(Scanner.bays) == nil then Scanner.scanWorkspace(false) end
+        local bays = Scanner.readBayViews()
+        local targetBay = specificBayIdx and bays[specificBayIdx] or nil
+        if not targetBay then
+            for idx = 1, 4 do
+                local b = bays[idx]
+                if b and not b.maxed and b.remaining > 0 then
+                    if not targetBay or b.tier < targetBay.tier then targetBay = b end
+                end
+            end
+        end
+        if not targetBay then return false end
+        local avail = math.max(0, (State.stats.cash or 0) - (State.cfg.cash_reserve or 0))
+        if targetBay.remaining > avail then return false end
+
+        local bayParts = Scanner.bays[targetBay.index]
+        local targetObj = bayParts and { part = bayParts.standSpot or bayParts.unloadZone, prompt = bayParts.prompt, click = bayParts.click } or nil
+        if not targetObj or not targetObj.part then return false end
+
+        local saved = hrp.CFrame
+        local prevTier = targetBay.tier
+        if stepToPartAndOpen(targetObj, nil) then
+            task.wait(0.15)
+            buyViaSimpleButtonGui({ "pay", "buy", "$" })
+            task.wait(0.15)
+            closeActiveGameScreen()
+        end
+        hrp.CFrame = saved
+        local after = Scanner.readBayViews()[targetBay.index]
+        if after and after.tier > prevTier then
+            State.stats.upgradesCount = State.stats.upgradesCount + 1
+            Compat.setStatus(State, "Unlocked Vehicle: " .. tostring(targetBay.nextLabel))
+            return true
+        end
+        return false
+    end
+
     function Sh.buyUpgradesStep()
         if not State.running then return 0 end
-        Scanner.refreshStats()
+        Scanner.refreshStats(true)
         local availableCash = math.max(0, State.stats.cash - (State.cfg.cash_reserve or 0))
         local bought = 0
-
-        -- 1) Try Sweep The Moon's native UpgradeTree nodes (`Node_<key>:<ring>`) + generic shop buttons in PlayerGui
         local lp = Players and Players.LocalPlayer
         local pg = Compat.getPlayerGui(lp)
+
+        -- 1) Live Sweep The Moon Sequential Progression via StatSheets + BayViews
+        local sheet = Scanner.readStatSheet()
+        if next(sheet) ~= nil then
+            local _, hrp = Scanner.getRootPart()
+            local savedPos = hrp and hrp.CFrame or nil
+            local seated = Scanner.getCurrentVehicleSeat() ~= nil
+
+            if not seated then
+                local plan = Sh.getSequentialCandidates()
+                local triedComp = false
+                for _, item in ipairs(plan) do
+                    if bought >= 5 or not State.running then break end
+                    if item.affordable then
+                        if item.screen == "toolShop" and State.cfg.auto_buy_brushes then
+                            if Sh.buyNextBrushNow() then
+                                bought = bought + 1
+                            end
+                        elseif item.screen == "bay" and (State.cfg.auto_buy_vehicles or State.cfg.auto_100_moon) then
+                            if Sh.buyNextVehicleBayNow(item.bayIdx) then
+                                bought = bought + 1
+                            end
+                        elseif item.screen == "upgradeComputer" then
+                            if not Scanner.upgradeComputer then Scanner.scanWorkspace(false) end
+                            if stepToPartAndOpen(Scanner.upgradeComputer, "UpgradesViewOpen") then
+                                triedComp = true
+                                local prevSheet = Scanner.readStatSheet()
+                                local prevLv = prevSheet[item.key] and prevSheet[item.key].level or item.level
+                                if buyViaUpgradesGui(item.key) then
+                                    task.wait(0.12)
+                                    local newSheet = Scanner.readStatSheet()
+                                    local newLv = newSheet[item.key] and newSheet[item.key].level or prevLv
+                                    if newLv > prevLv then
+                                        bought = bought + 1
+                                        State.stats.upgradesCount = State.stats.upgradesCount + 1
+                                        Compat.setStatus(State, "Upgraded " .. tostring(item.label))
+                                    end
+                                end
+                            end
+                        end
+                    elseif State.cfg.sequential_prog then
+                        -- Wait for cash if top priority sequential item is next (don't waste cash on WalkSpeed/filler!)
+                        if item.key == "brush" or item.key == "canister" then
+                            break
+                        end
+                    end
+                end
+                if triedComp then
+                    closeActiveGameScreen()
+                end
+                if savedPos and hrp and bought > 0 and State.cfg.return_after_sell then
+                    hrp.CFrame = savedPos
+                end
+            end
+        end
+
+        -- 2) Generic / Mock PlayerGui shop button pass (works for already-open GUIs and offline unit tests!)
         if pg then
             local ownGui = pg:FindFirstChild("LaMatanzaSTM")
             local candidates = {}
@@ -120,7 +460,6 @@ local function createShop(Compat, State, Scanner)
                     if desc:IsA("TextButton") and string.lower(desc.Name) == "buy" then
                         buyButton = desc
                     end
-                    -- Native Sweep The Moon UpgradeTree node (`Node_payout:1`, `Node_headWidth:2`, etc.)
                     if desc:IsA("Frame") and string.sub(desc.Name, 1, 5) == "Node_" then
                         local nextRing = desc:FindFirstChild("NextRing")
                         if not nextRing or nextRing.Visible then
@@ -189,11 +528,11 @@ local function createShop(Compat, State, Scanner)
             end
         end
 
-        -- 2) Also fire learned or discovered Upgrade Remote safely if cash allows
+        -- 3) Also fire explicitly learned Upgrade Remote safely if cash allows
         local rem = State.learned.upgradeRemote
         if not rem then
             for _, r in ipairs(Scanner.remotes) do
-                if r.role == "upgrade" then
+                if r.role == "upgrade" and not string.find(string.lower(r.name), "ui_", 1, true) then
                     rem = r.inst
                     break
                 end
@@ -208,8 +547,7 @@ local function createShop(Compat, State, Scanner)
                         bought = bought + 1
                         State.stats.upgradesCount = State.stats.upgradesCount + 1
                     else
-                        local targetStat = order[1] or "Payout"
-                        rem:FireServer(targetStat)
+                        rem:FireServer(order[1] or "payout")
                         bought = bought + 1
                         State.stats.upgradesCount = State.stats.upgradesCount + 1
                     end
@@ -217,7 +555,7 @@ local function createShop(Compat, State, Scanner)
                     if State.learned.upgradeArgs and #State.learned.upgradeArgs > 0 then
                         rem:InvokeServer(table.unpack(State.learned.upgradeArgs))
                     else
-                        rem:InvokeServer(order[1] or "Payout")
+                        rem:InvokeServer(order[1] or "payout")
                     end
                     bought = bought + 1
                     State.stats.upgradesCount = State.stats.upgradesCount + 1

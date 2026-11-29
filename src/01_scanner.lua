@@ -14,6 +14,9 @@ local function createScanner(Compat, State)
     S.vehicleUploads = {} -- vehicle unload bays (Bay1..4.UnloadZone / VehicleBay.Unload)
     S.docks          = {} -- BasketHeaps / RobotsLocal / Drone docks
     S.shops          = {} -- ToolShelf / Upgrade kiosks
+    S.upgradeComputer = nil -- ControlRoom.UpgradeComputer
+    S.toolRack        = nil -- ToolShop.ToolRack
+    S.bays            = {} -- [1..4] = { standSpot, unloadZone, prompt, click }
     S.gameMenus      = {} -- PlayerGui ScreenGuis
     S.remotes        = {} -- ReplicatedStorage remotes
     S.specials       = {} -- Workspace.ShardDrops + golden tiles
@@ -161,19 +164,37 @@ local function createScanner(Compat, State)
         return char:FindFirstChildOfClass("Tool")
     end
 
+    local BRUSH_ATTR_RANK = {
+        toothbrush = 10,
+        starter    = 20,
+        hand       = 30,
+        house      = 40,
+        wide       = 50,
+        extrawide  = 60,
+    }
+
     function S.findBestBrushTool()
         local lp = Players and Players.LocalPlayer
         if not lp then return nil end
         local equipped = S.getEquippedTool()
         local bp = Compat.getBackpack(lp)
         local best = equipped
-        local bestScore = equipped and 1 or 0
+        local bestScore = -1
 
-        local brushKeys = { "rover", "sweeper", "industrial", "t%-bar", "tbar", "scrub", "vacuum", "broom", "brush", "mop", "clean", "tooth" }
+        local brushKeys = { "rover", "sweeper", "t%-bar", "tbar", "large", "broom", "dustpan", "scrub", "brush", "mop", "clean", "tooth" }
         local function scoreTool(t)
             if not t or not t:IsA("Tool") then return -1 end
+            local okB, bAttr = pcall(function() return t:GetAttribute("Brush") end)
+            if okB and type(bAttr) == "string" and #bAttr > 0 then
+                local rank = BRUSH_ATTR_RANK[string.lower(tostring(bAttr))]
+                if rank then return 200 + rank end
+                return 190
+            end
+            if pcall(function() return t:GetAttribute("BuildTool") end) and t:GetAttribute("BuildTool") == true then
+                return 0
+            end
             local lname = lowerName(t)
-            if containsAny(lname, { "phone", "camera", "map", "radio" }) then
+            if containsAny(lname, { "phone", "camera", "map", "radio", "build" }) then
                 return 0
             end
             for idx, key in ipairs(brushKeys) do
@@ -199,6 +220,63 @@ local function createScanner(Compat, State)
             end
         end
         return best
+    end
+
+    function S.readStatSheet()
+        local out = {}
+        local lp = Players and Players.LocalPlayer
+        if not lp or not ReplicatedStorage then return out end
+        local ss = ReplicatedStorage:FindFirstChild("StatSheets")
+        if not ss then return out end
+        local sheet = ss:FindFirstChild(tostring(lp.UserId))
+        if not sheet then
+            for _, ch in ipairs(ss:GetChildren()) do
+                sheet = ch
+                break
+            end
+        end
+        if not sheet then return out end
+        for _, cfg in ipairs(sheet:GetChildren()) do
+            local okA, attrs = pcall(function() return cfg:GetAttributes() end)
+            if okA and type(attrs) == "table" then
+                out[cfg.Name] = {
+                    key      = cfg.Name,
+                    level    = tonumber(attrs.Level) or 0,
+                    maxLevel = tonumber(attrs.MaxLevel) or 0,
+                    price    = tonumber(attrs.Price),
+                    screen   = tostring(attrs.Screen or "upgradeComputer"),
+                    label    = tostring(attrs.Label or cfg.Name),
+                }
+            end
+        end
+        return out
+    end
+
+    function S.readBayViews()
+        local out = {}
+        if not ReplicatedStorage then return out end
+        local bv = ReplicatedStorage:FindFirstChild("BayViews")
+        if not bv then return out end
+        for _, ch in ipairs(bv:GetChildren()) do
+            local okA, attrs = pcall(function() return ch:GetAttributes() end)
+            if okA and type(attrs) == "table" then
+                local idx = tonumber(attrs.BayIndex)
+                if idx then
+                    out[idx] = {
+                        index     = idx,
+                        tier      = tonumber(attrs.BayTier) or 0,
+                        tierKey   = tostring(attrs.BayTierKey or ""),
+                        nextKey   = tostring(attrs.BayNextKey or ""),
+                        nextLabel = tostring(attrs.BayNextLabel or ""),
+                        price     = tonumber(attrs.BayPrice) or 0,
+                        remaining = tonumber(attrs.BayRemaining) or 0,
+                        maxed     = attrs.BayMaxed == true,
+                        vehState  = tostring(attrs.BayVehicleState or ""),
+                    }
+                end
+            end
+        end
+        return out
     end
 
     -- Reads ValueObjects + Attributes on a container recursively up to shallow depth
@@ -480,20 +558,25 @@ local function createScanner(Compat, State)
         local newDocks = {}
         local newShops = {}
         local newSpecials = {}
+        local newBays = {}
+        local foundUpgComp = nil
+        local foundToolRack = nil
 
         local _, hrp = S.getRootPart()
         local origin = hrp and hrp.Position or Vector3.new(0, 0, 0)
         local maxTiles = 600
 
-        -- 1) Dedicated Sweep The Moon DustClient (40,000+ rotated WedgePart triangles — nearest-first spatial sample!)
+        -- 1) Dedicated Sweep The Moon DustClient:
+        --    DustFloor = CLEAN moon floor (IGNORE!)
+        --    DustWedge / DustRect with Pos.Y > -500 = REAL ACTIVE DUST! (Cleaned dust is pooled at Y = -20000)
         local dustClient = Workspace:FindFirstChild("DustClient")
         if dustClient then
             local dList = dustClient:GetChildren()
             local total = #dList
-            local step = math.max(1, math.floor(total / 2500))
             local candidates = {}
-            for idx = 1, total, step do
-                if yieldSafe and (idx % (step * 400) == 0) then
+            local seenKeys = {}
+            for idx = 1, total do
+                if yieldSafe and (idx % 2500 == 0) then
                     task.wait()
                     if not State.running then
                         isScanningWorkspace = false
@@ -501,23 +584,36 @@ local function createScanner(Compat, State)
                     end
                 end
                 local inst = dList[idx]
-                if inst and inst:IsA("BasePart") and inst.Transparency < 0.95 then
-                    local pos = inst.Position
-                    local dist = (pos - origin).Magnitude
-                    table.insert(candidates, {
-                        part = inst,
-                        pos = pos,
-                        -- DustFloor is a rotated WedgePart where Size.X is thickness (~1) and Size.Y/Z are floor edges!
-                        sizeX = inst:IsA("WedgePart") and math.clamp(inst.Size.Z, 4, 24) or math.clamp(inst.Size.X, 4, 32),
-                        sizeZ = inst:IsA("WedgePart") and math.clamp(inst.Size.Y, 4, 24) or math.clamp(inst.Size.Z, 4, 32),
-                        topY = pos.Y, -- never add Size.Y*0.5 on rotated WedgePart; getGroundY raycasts exact floor!
-                        key = string.format("%d_%d", math.floor(pos.X / 4), math.floor(pos.Z / 4)),
-                        quad = computeQuadrantKey(inst),
-                        golden = inst:GetAttribute("Golden") == true,
-                        prompt = nil,
-                        click = nil,
-                        dist = dist,
-                    })
+                if inst and inst:IsA("BasePart") then
+                    local nm = inst.Name
+                    if (nm == "DustWedge" or nm == "DustRect") and inst.Transparency < 0.95 then
+                        local pos = inst.Position
+                        if pos.Y > -500 then
+                            local sz = inst.Size
+                            local isWedge = inst:IsA("WedgePart")
+                            local sx: number = tonumber(isWedge and sz.Z or sz.X) or 0
+                            local sz2: number = tonumber(isWedge and sz.Y or sz.Z) or 0
+                            if math.max(sx, sz2) >= 0.7 then
+                                local k = string.format("%d_%d", math.floor(pos.X / 5), math.floor(pos.Z / 5))
+                                if not seenKeys[k] then
+                                    seenKeys[k] = true
+                                    table.insert(candidates, {
+                                        part = inst,
+                                        pos = pos,
+                                        sizeX = math.clamp(sx, 2, 24),
+                                        sizeZ = math.clamp(sz2, 2, 24),
+                                        topY = pos.Y,
+                                        key = k,
+                                        quad = computeQuadrantKey(inst),
+                                        golden = inst:GetAttribute("Golden") == true,
+                                        prompt = nil,
+                                        click = nil,
+                                        dist = (pos - origin).Magnitude,
+                                    })
+                                end
+                            end
+                        end
+                    end
                 end
             end
             table.sort(candidates, function(a, b) return a.dist < b.dist end)
@@ -598,9 +694,11 @@ local function createScanner(Compat, State)
                         local click = inst:FindFirstChildOfClass("ClickDetector") or (inst.Parent and inst.Parent:FindFirstChildOfClass("ClickDetector"))
                         local hasTouch = inst:FindFirstChildOfClass("TouchTransmitter") ~= nil
 
-                        -- Exact Sweep The Moon foot deposit pads (IntakePad / IntakeZone / DepositRing) — exclude signs/flaps/ducts!
+                        -- Exact Sweep The Moon foot deposit pads (prefer IntakePad at Y=0.2; fallback to IntakeZone)
                         local isDeco = containsAny(combo, { "sign", "board", "flap", "duct", "flow", "glow", "grate", "static", "roof", "wall", "floor", "mouth" })
-                        if not isDeco and (ln == "intakepad" or ln == "intakezone" or containsAny(ln, { "depositring", "depositpad", "sellpad", "sellring" })) then
+                        local isPad = (ln == "intakepad" or containsAny(ln, { "depositring", "depositpad", "sellpad", "sellring" }))
+                        local isZoneFallback = (ln == "intakezone" and (not inst.Parent or not inst.Parent:FindFirstChild("IntakePad")))
+                        if not isDeco and (isPad or isZoneFallback) then
                             table.insert(newDeposits, {
                                 part = inst,
                                 prompt = prompt,
@@ -616,6 +714,25 @@ local function createScanner(Compat, State)
                                 hasTouch = hasTouch,
                                 name = (inst.Parent and inst.Parent.Name or "") .. "." .. inst.Name,
                             })
+                            local bayAttr = tonumber(inst:GetAttribute("Bay")) or tonumber(pn:match("bay(%d)"))
+                            if bayAttr then
+                                newBays[bayAttr] = newBays[bayAttr] or {}
+                                newBays[bayAttr].unloadZone = inst
+                            end
+                        elseif ln == "standspot" then
+                            local bayAttr = tonumber(inst:GetAttribute("Bay")) or tonumber(pn:match("bay(%d)"))
+                            if bayAttr then
+                                newBays[bayAttr] = newBays[bayAttr] or {}
+                                newBays[bayAttr].standSpot = inst
+                                newBays[bayAttr].prompt = prompt or newBays[bayAttr].prompt
+                                newBays[bayAttr].click = click or newBays[bayAttr].click
+                            end
+                        elseif ln == "upgradecomputer" and not foundUpgComp then
+                            foundUpgComp = { part = inst, prompt = prompt, click = click, name = "UpgradeComputer" }
+                            table.insert(newShops, { obj = inst.Parent or inst, part = inst, prompt = prompt, click = click, hasTouch = hasTouch, name = "UpgradeComputer" })
+                        elseif ln == "toolrack" and not foundToolRack then
+                            foundToolRack = { part = inst, prompt = prompt, click = click, name = "ToolRack" }
+                            table.insert(newShops, { obj = inst.Parent or inst, part = inst, prompt = prompt, click = click, hasTouch = hasTouch, name = "ToolRack" })
                         elseif not isDeco and containsAny(combo, { "dock", "drone", "hive", "mite", "robotstation" }) and (prompt or click or hasTouch) then
                             table.insert(newDocks, {
                                 obj = inst.Parent or inst,
@@ -658,12 +775,15 @@ local function createScanner(Compat, State)
             end
         end
 
-        S.tiles          = newTiles
-        S.deposits       = newDeposits
-        S.vehicleUploads = newVehUploads
-        S.docks          = newDocks
-        S.shops          = newShops
-        S.specials       = newSpecials
+        S.tiles           = newTiles
+        S.deposits        = newDeposits
+        S.vehicleUploads  = newVehUploads
+        S.docks           = newDocks
+        S.shops           = newShops
+        S.specials        = newSpecials
+        S.bays            = newBays
+        S.upgradeComputer = foundUpgComp
+        S.toolRack        = foundToolRack
 
         State.stats.dirtyCount = #newTiles
         if #newTiles > 0 or #newDeposits > 0 or #newVehUploads > 0 then

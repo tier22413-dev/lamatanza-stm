@@ -136,6 +136,31 @@ check("Vehicle Anti-Eject re-seats driver after unexpected dismount",
         (mockSeat.Position - world.hrp.Position).Magnitude))
 api.State.cfg.vehicle_anti_eject = false
 world.hum.SeatPart = nil
+-- Test native Sweep The Moon StatSheets sequential priority (ignores walkSpeed, prioritizes Brush/Bag/Money) & Vehicle Steering
+local ReplicatedStorage = world.env.game:GetService("ReplicatedStorage")
+local ss = world.env.Instance.new("Folder"); ss.Name = "StatSheets"; ss.Parent = ReplicatedStorage
+local mySheet = world.env.Instance.new("Folder"); mySheet.Name = tostring(world.lp.UserId); mySheet.Parent = ss
+local function addStat(name, lv, maxLv, price, screen)
+    local c = world.env.Instance.new("Configuration"); c.Name = name; c.Parent = mySheet
+    c:SetAttribute("Level", lv); c:SetAttribute("MaxLevel", maxLv); c:SetAttribute("Price", price); c:SetAttribute("Screen", screen); c:SetAttribute("Label", name)
+end
+addStat("brush", 1, 5, 30, "toolShop")
+addStat("canister", 1, 6, 20, "upgradeComputer")
+addStat("walkSpeed", 0, 3, 80, "upgradeComputer")
+addStat("payout", 0, 3, 300, "upgradeComputer")
+api.State.cfg.upgrade_speed = false
+api.State.cfg.auto_buy_brushes = true
+local seqPlan = api.Shop.getSequentialCandidates()
+local hasWalkSpeed = false
+for _, item in ipairs(seqPlan) do
+    if item.key == "walkSpeed" then hasWalkSpeed = true end
+end
+check("Sequential plan excludes walkSpeed when upgrade_speed=false", not hasWalkSpeed and #seqPlan >= 3 and seqPlan[1].key == "brush")
+ss:Destroy()
+
+local thr, str = api.Farm.computeVehicleSteer(world.env.Vector3.new(0, 0, 0), world.env.Vector3.new(0, 0, -1), world.env.Vector3.new(20, 0, -20))
+check("Vehicle AutoFarm steering produces valid forward+steer", thr > 0 and math.abs(str) > 0.1)
+
 world.paintSig:Fire()
 check("DrawingImmediate ESP painted markers", world.getPaintDraws() > 0, "draws=" .. world.getPaintDraws())
 world.lp.Idled:Fire()

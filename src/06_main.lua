@@ -81,6 +81,21 @@ local function bootstrap(Modules)
                 if ui then ui.toast("Upgrades executed: " .. tostring(n), false) end
             end)
         end,
+        buyNextBrushNow = function()
+            task.spawn(function()
+                local ok = Shop.buyNextBrushNow()
+                if ui then ui.toast(ok and "Bought next Brush!" or "Need more cash / stand clear", not ok) end
+            end)
+        end,
+        buyNextVehicleBayNow = function()
+            task.spawn(function()
+                local ok = Shop.buyNextVehicleBayNow()
+                if ui then ui.toast(ok and "Unlocked / paid Bay Vehicle!" or "Need more cash for Bay", not ok) end
+            end)
+        end,
+        getNextPlanText = function()
+            return Shop.getNextPlanText()
+        end,
         rollClassOnce = function()
             task.spawn(function() Shop.rollClassOnce() end)
         end,
