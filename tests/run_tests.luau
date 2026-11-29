@@ -89,7 +89,14 @@ check("Upgrades bought free + $50 while obeying $500 reserve", bought >= 2 and w
 api.Shop.rollClassOnce()
 check("Class Roll remote fired", world.remRoll._calls == 1)
 
--- 8. Verify Player Movement, DrawingImmediate ESP, Anti-AFK, UI Toggle Key, Dump Clipboard
+-- 8. Verify Player Movement, Tool Sweep Speed Lock, DrawingImmediate ESP, Anti-AFK, UI Toggle Key
+api.State.cfg.speed_enabled = false
+api.State.cfg.sweep_speed_boost = true
+api.State.cfg.sweep_speed_val = 65
+api.PlayerEsp.stepMovement(0.016)
+world.hum.WalkSpeed = 8 -- Simulate game trying to slow player down while sweeping with toothbrush!
+check("Tool Sweep Speed Lock overrides game slowdown (8 -> 65)", world.hum.WalkSpeed == 65, "spd=" .. tostring(world.hum.WalkSpeed))
+
 api.State.cfg.speed_enabled = true
 api.State.cfg.walk_speed = 64
 api.State.cfg.esp_enabled = true
@@ -133,7 +140,7 @@ local sliderDelay = gui:FindFirstChild("Slider_sweep_delay_ms", true)
 local sliderTrack = sliderDelay and sliderDelay:FindFirstChild("Track")
 if sliderTrack then
     sliderTrack.InputBegan:Fire({ UserInputType = Enum.UserInputType.MouseButton1, Position = world.env.Vector2.new(50, 0) })
-    check("UI Slider drag updates sweep_delay_ms", api.State.cfg.sweep_delay_ms == 200, "val=" .. tostring(api.State.cfg.sweep_delay_ms))
+    check("UI Slider drag updates sweep_delay_ms", api.State.cfg.sweep_delay_ms == 135, "val=" .. tostring(api.State.cfg.sweep_delay_ms))
 end
 
 local dummySweep = world.env.Instance.new("RemoteEvent")

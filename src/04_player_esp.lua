@@ -15,6 +15,47 @@ local function createPlayerEsp(Compat, State, Scanner)
     local fallbackDrawings = {}
     local billboardPool = {}
     local espGui = nil
+    local boundHumanoid = nil
+    local speedSignalConn = nil
+    local settingSpeedGuard = false
+
+    local function desiredWalkSpeed()
+        if State.cfg.fly_enabled then return nil end
+        if State.cfg.speed_enabled then
+            return State.cfg.walk_speed or 44
+        end
+        if State.cfg.sweep_speed_boost then
+            local holdingTool = Scanner.getEquippedTool() ~= nil
+            if holdingTool or State.cfg.auto_sweep or State.cfg.auto_100_moon then
+                return State.cfg.sweep_speed_val or 65
+            end
+        end
+        return nil
+    end
+
+    local function ensureSpeedPropertyLock(hum)
+        if hum == boundHumanoid then return end
+        if speedSignalConn then
+            pcall(function() speedSignalConn:Disconnect() end)
+            speedSignalConn = nil
+        end
+        boundHumanoid = hum
+        if hum and type(hum.GetPropertyChangedSignal) == "function" then
+            local ok, sig = pcall(function() return hum:GetPropertyChangedSignal("WalkSpeed") end)
+            if ok and sig then
+                speedSignalConn = sig:Connect(function()
+                    if settingSpeedGuard or not State.running then return end
+                    local want = desiredWalkSpeed()
+                    if want and hum.WalkSpeed < want then
+                        settingSpeedGuard = true
+                        pcall(function() hum.WalkSpeed = want end)
+                        settingSpeedGuard = false
+                    end
+                end)
+                Compat.trackConn(State, speedSignalConn)
+            end
+        end
+    end
 
     local function clearFallbackDrawings()
         for _, d in ipairs(fallbackDrawings) do
@@ -89,43 +130,49 @@ local function createPlayerEsp(Compat, State, Scanner)
     function PE.stepMovement(dt)
         local char, hrp, hum = Scanner.getRootPart()
         if not char or not hrp or not hum then return end
+        ensureSpeedPropertyLock(hum)
 
         -- Enforce fast WalkSpeed while sweeping with Toothbrush/Brush/any Tool OR custom WalkSpeed
-        if not State.cfg.fly_enabled then
-            local holdingTool = Scanner.getEquippedTool() ~= nil
+        local wantSpd = desiredWalkSpeed()
+        if wantSpd then
+            if hum.WalkSpeed < wantSpd or State.cfg.speed_enabled then
+                settingSpeedGuard = true
+                hum.WalkSpeed = wantSpd
+                settingSpeedGuard = false
+            end
             if State.cfg.speed_enabled then
-                hum.WalkSpeed = State.cfg.walk_speed
                 pcall(function()
                     hum.UseJumpPower = true
                     hum.JumpPower = State.cfg.jump_power
                 end)
-            elseif State.cfg.sweep_speed_boost and (holdingTool or State.cfg.auto_sweep or State.cfg.auto_100_moon) then
-                local want = State.cfg.sweep_speed_val or 56
-                if hum.WalkSpeed < want then
-                    hum.WalkSpeed = want
-                end
             end
         end
 
-        -- Vehicle / Sweeper / Rover Boost (MaxSpeed + Torque + TurnSpeed + forward assist)
+        -- Vehicle / Sweeper / Rover Boost (MaxSpeed + Torque + TurnSpeed + forward/reverse throttle assist)
         if State.cfg.vehicle_boost or State.cfg.auto_100_moon then
             local seat = Scanner.getCurrentVehicleSeat()
             if seat and seat:IsA("VehicleSeat") then
                 local targetSpd = State.cfg.vehicle_speed or 140
                 seat.MaxSpeed = targetSpd
-                if seat.Torque and seat.Torque < 12000 then
-                    seat.Torque = 12000
+                if seat.Torque and seat.Torque < 15000 then
+                    seat.Torque = 15000
                 end
                 if seat.TurnSpeed and seat.TurnSpeed < 2.5 then
                     seat.TurnSpeed = 2.5
                 end
-                if UIS and UIS:IsKeyDown(Enum.KeyCode.W) then
+                local throttle = tonumber(seat.ThrottleFloat) or tonumber(seat.Throttle) or 0
+                if throttle == 0 and UIS then
+                    if UIS:IsKeyDown(Enum.KeyCode.W) then throttle = 1
+                    elseif UIS:IsKeyDown(Enum.KeyCode.S) then throttle = -1 end
+                end
+                if math.abs(throttle) > 0.05 then
                     pcall(function()
                         local lv = seat.CFrame.LookVector
                         local curVel = seat.AssemblyLinearVelocity
                         local flat = Vector3.new(lv.X, 0, lv.Z)
                         if flat.Magnitude > 0.01 then
-                            seat.AssemblyLinearVelocity = Vector3.new(flat.Unit.X * targetSpd * 0.65, curVel.Y, flat.Unit.Z * targetSpd * 0.65)
+                            local dir = flat.Unit * throttle
+                            seat.AssemblyLinearVelocity = Vector3.new(dir.X * targetSpd * 0.72, curVel.Y, dir.Z * targetSpd * 0.72)
                         end
                     end)
                 end

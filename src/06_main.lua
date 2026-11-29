@@ -56,6 +56,10 @@ local function bootstrap(Modules)
 
     local Actions = {
         unload = unloadAll,
+        resetVisited = function()
+            Farm.resetVisited()
+            if ui then ui.toast("Visited tiles cache cleared", false) end
+        end,
         forceDepositNow = function()
             task.spawn(function() Farm.forceDepositNow() end)
         end,

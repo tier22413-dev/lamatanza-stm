@@ -60,6 +60,12 @@ function CFrameClass.new(x, y, z)
     cf.RightVector = Vector3Class.new(1, 0, 0)
     return cf
 end
+function CFrameClass.lookAt(fromPos, toPos)
+    local cf = CFrameClass.new(fromPos)
+    local d = toPos - fromPos
+    cf.LookVector = d.Magnitude > 1e-5 and d.Unit or Vector3Class.new(0, 0, -1)
+    return cf
+end
 function CFrameClass.__mul(a, b)
     if type(b) == "table" and b.Position then
         return CFrameClass.new(a.Position + b.Position)
@@ -128,6 +134,8 @@ local function makeInstance(className, name, parent)
         Name = name or className,
         _children = {},
         _attrs = {},
+        _props = {},
+        _propSignals = {},
         _parent = nil,
         Transparency = 0,
         Visible = true,
@@ -152,6 +160,7 @@ local function makeInstance(className, name, parent)
     local mt = {
         __index = function(t, k)
             if k == "Parent" then return rawget(t, "_parent") end
+            if k == "WalkSpeed" then return rawget(t, "_props").WalkSpeed end
             if k == "Position" then
                 local cf = rawget(t, "CFrame")
                 return cf and cf.Position or Vector3Class.zero
@@ -178,6 +187,12 @@ local function makeInstance(className, name, parent)
                 end
             elseif k == "Position" and rawget(t, "ClassName") == "Part" then
                 rawset(t, "CFrame", CFrameClass.new(v))
+            elseif k == "WalkSpeed" then
+                rawget(t, "_props").WalkSpeed = v
+                local sigs = rawget(t, "_propSignals")
+                if sigs and sigs.WalkSpeed then
+                    sigs.WalkSpeed:Fire()
+                end
             else
                 rawset(t, k, v)
             end
@@ -186,6 +201,13 @@ local function makeInstance(className, name, parent)
     setmetatable(obj, mt)
     if parent then obj.Parent = parent end
     return obj
+end
+
+function Inst:GetPropertyChangedSignal(prop)
+    if not self._propSignals[prop] then
+        self._propSignals[prop] = Signal.new()
+    end
+    return self._propSignals[prop]
 end
 
 function Inst:IsA(cn)

@@ -382,26 +382,28 @@ M.Palette = {
 function M.defaultConfig()
     return {
         -- Master Auto 100% Moon Loop (MISC)
-        auto_100_moon     = false,
+        auto_100_moon       = false,
         auto_collect_shards = true,
-        sweep_speed_boost = true,            -- keep fast movement while holding toothbrush/brush
-        sweep_speed_val   = 56,              -- speed enforced during active tool sweep
+        sweep_speed_boost   = true,          -- lock fast WalkSpeed even while sweeping with toothbrush/brush
+        sweep_speed_val     = 65,            -- speed enforced during active tool sweep
 
-        -- Fast Sweep Engine
+        -- Fast Sweep Engine (Serpentine Lawnmower Rework)
         auto_sweep        = false,
-        sweep_mode        = "Fast Teleport", -- "Fast Teleport" | "Smooth Tween" | "Radius Aura"
+        sweep_mode        = "Lawnmower Glide", -- "Lawnmower Glide" | "Smart MoveTo" | "Radius Aura"
         quadrant_first    = true,
-        sweep_delay_ms    = 45,              -- 0..500 ms (tuned around fast tile clearing)
-        hover_height      = 3.5,             -- studs above tile center
-        aura_radius       = 42,              -- studs for radius/touch aura
+        glide_speed       = 115,             -- studs/sec ground sweep speed (40..320)
+        lane_width        = 4.5,             -- studs between serpentine passes on a tile
+        sweep_delay_ms    = 35,              -- tick interval ms
+        hover_height      = 0.0,             -- extra height offset above ground (0 = natural feet on ground)
+        aura_radius       = 36,              -- studs for radius/touch aura
         auto_equip_tool   = true,
         use_touch_aura    = true,
         use_remote_sweep  = true,
 
         -- Auto Sell / Deposit & Docks
         auto_deposit      = true,
-        deposit_pct       = 95,              -- empty canister when >= X%
-        deposit_hold_ms   = 450,             -- wait/pulse at base pad
+        deposit_pct       = 92,              -- empty canister when >= X%
+        deposit_hold_ms   = 2400,            -- max wait ms while canister drains at IntakePad
         return_after_sell = true,
         auto_empty_docks  = false,
         dock_interval_s   = 5.0,

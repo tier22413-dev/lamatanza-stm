@@ -13,7 +13,7 @@ local UDim: any = _g.UDim
 local UDim2: any = _g.UDim2
 local ColorSequence: any = _g.ColorSequence
 local ColorSequenceKeypoint: any = _g.ColorSequenceKeypoint
-local TweenInfo: any = _g.TweenInfo
+local RaycastParams: any = _g.RaycastParams
 local typeof: any = _g.typeof
 local warn: any = _g.warn
 

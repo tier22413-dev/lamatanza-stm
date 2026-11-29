@@ -89,6 +89,36 @@ local function createScanner(Compat, State)
         return false
     end
 
+    function S.getStandingHeight()
+        local char, hrp, hum = S.getRootPart()
+        if not char or not hrp then return 3.0 end
+        local hip = (hum and hum.HipHeight and hum.HipHeight > 0) and hum.HipHeight or 2.0
+        local halfRoot = (hrp.Size and hrp.Size.Y) and (hrp.Size.Y * 0.5) or 1.0
+        return hip + halfRoot
+    end
+
+    function S.getGroundY(x, z, fallbackY)
+        if Workspace and type(Workspace.Raycast) == "function" and type(RaycastParams) == "table" and type(RaycastParams.new) == "function" then
+            local ok, res = pcall(function()
+                local rp = RaycastParams.new()
+                local ignore = {}
+                local char = select(1, S.getRootPart())
+                if char then table.insert(ignore, char) end
+                local dc = Workspace:FindFirstChild("DustBackdrop")
+                if dc then table.insert(ignore, dc) end
+                local bv = Workspace:FindFirstChild("BrushVisuals")
+                if bv then table.insert(ignore, bv) end
+                rp.FilterType = Enum.RaycastFilterType.Exclude
+                rp.FilterDescendantsInstances = ignore
+                return Workspace:Raycast(Vector3.new(x, (fallbackY or 20) + 60, z), Vector3.new(0, -160, 0), rp)
+            end)
+            if ok and res and res.Position then
+                return res.Position.Y
+            end
+        end
+        return fallbackY or 0
+    end
+
     function S.getRootPart()
         local lp = Players and Players.LocalPlayer
         local char = lp and lp.Character
@@ -400,14 +430,19 @@ local function createScanner(Compat, State)
                 if inst:IsA("BasePart") and inst.Transparency < 0.95 then
                     local isDirty, isGolden = classifyTilePart(inst)
                     if isDirty or (inst.Size.X <= 80 and inst.Size.Z <= 80 and inst.Size.X >= 0.3) then
+                        local pos = inst.Position
                         table.insert(newTiles, {
                             part = inst,
-                            pos = inst.Position,
+                            pos = pos,
+                            sizeX = math.max(4, inst.Size.X),
+                            sizeZ = math.max(4, inst.Size.Z),
+                            topY = pos.Y + inst.Size.Y * 0.5,
+                            key = string.format("%d_%d", math.floor(pos.X + 0.5), math.floor(pos.Z + 0.5)),
                             quad = computeQuadrantKey(inst),
                             golden = isGolden,
                             prompt = inst:FindFirstChildOfClass("ProximityPrompt"),
                             click = inst:FindFirstChildOfClass("ClickDetector"),
-                            dist = (inst.Position - origin).Magnitude,
+                            dist = (pos - origin).Magnitude,
                         })
                     end
                 end
@@ -525,14 +560,19 @@ local function createScanner(Compat, State)
                         elseif not dustClient and #newTiles < maxTiles then
                             local isDirty, isGolden = classifyTilePart(inst)
                             if isDirty then
+                                local pos = inst.Position
                                 table.insert(newTiles, {
                                     part = inst,
-                                    pos = inst.Position,
+                                    pos = pos,
+                                    sizeX = math.max(4, inst.Size.X),
+                                    sizeZ = math.max(4, inst.Size.Z),
+                                    topY = pos.Y + inst.Size.Y * 0.5,
+                                    key = string.format("%d_%d", math.floor(pos.X + 0.5), math.floor(pos.Z + 0.5)),
                                     quad = computeQuadrantKey(inst),
                                     golden = isGolden,
                                     prompt = prompt,
                                     click = click,
-                                    dist = (inst.Position - origin).Magnitude,
+                                    dist = (pos - origin).Magnitude,
                                 })
                             end
                         end
@@ -797,6 +837,25 @@ local function createScanner(Compat, State)
         if Workspace then
             for _, c in ipairs(Workspace:GetChildren()) do
                 table.insert(lines, "  " .. c.Name .. " <" .. c.ClassName .. ">")
+            end
+            local dc = Workspace:FindFirstChild("DustClient")
+            if dc then
+                local ch = dc:GetChildren()
+                table.insert(lines, string.format("\n-- DustClient Sample (%d children) --", #ch))
+                for i = 1, math.min(#ch, 5) do
+                    local s = ch[i]
+                    local extra = s:IsA("BasePart") and string.format(" Size=(%.1f,%.1f,%.1f) Pos=(%.1f,%.1f,%.1f) Trans=%.2f",
+                        s.Size.X, s.Size.Y, s.Size.Z, s.Position.X, s.Position.Y, s.Position.Z, s.Transparency) or ""
+                    table.insert(lines, "  " .. s.Name .. " <" .. s.ClassName .. ">" .. extra .. " sub=" .. tostring(#s:GetChildren()))
+                end
+            end
+        end
+        if S.stmRemotes.moonStatsRead then
+            local okM, resM = pcall(function() return S.stmRemotes.moonStatsRead:InvokeServer() end)
+            if okM and type(resM) == "table" then
+                local kv = {}
+                for k, v in pairs(resM) do table.insert(kv, tostring(k) .. "=" .. tostring(v)) end
+                table.insert(lines, "\n-- MoonStats_Read -- " .. table.concat(kv, ", "))
             end
         end
         return table.concat(lines, "\n")
