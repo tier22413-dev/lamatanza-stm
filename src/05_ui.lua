@@ -305,14 +305,15 @@ local function createUI(Compat, State, Actions)
             Text = "",
             AutoButtonColor = false,
         }, holder)
-        stroke(btn, P.Border, 1)
-        newInst("UIGradient", {
-            Rotation = 90,
-            Color = ColorSequence.new({
-                ColorSequenceKeypoint.new(0, P.Panel),
-                ColorSequenceKeypoint.new(1, P.PanelBottom),
-            }),
-        }, btn)
+        local st = stroke(btn, P.Border, 1)
+        Compat.trackConn(State, btn.MouseEnter:Connect(function()
+            btn.BackgroundColor3 = P.PanelHover
+            st.Color = P.Accent
+        end))
+        Compat.trackConn(State, btn.MouseLeave:Connect(function()
+            btn.BackgroundColor3 = P.Panel
+            st.Color = P.Border
+        end))
 
         local function sync()
             btn.Text = tostring(State.cfg[cfgKey] or options[1]) .. "  ▾"
@@ -349,13 +350,6 @@ local function createUI(Compat, State, Actions)
             AutoButtonColor = false,
         }, parent)
         local st = stroke(btn, primary and P.AccentDark or P.Border, 1)
-        newInst("UIGradient", {
-            Rotation = 90,
-            Color = ColorSequence.new({
-                ColorSequenceKeypoint.new(0, P.Panel),
-                ColorSequenceKeypoint.new(1, P.PanelBottom),
-            }),
-        }, btn)
 
         if primary then
             newInst("Frame", {
@@ -367,9 +361,11 @@ local function createUI(Compat, State, Actions)
         end
 
         Compat.trackConn(State, btn.MouseEnter:Connect(function()
+            btn.BackgroundColor3 = P.PanelHover
             st.Color = P.Accent
         end))
         Compat.trackConn(State, btn.MouseLeave:Connect(function()
+            btn.BackgroundColor3 = P.Panel
             st.Color = primary and P.AccentDark or P.Border
         end))
         Compat.trackConn(State, btn.MouseButton1Click:Connect(function()
@@ -588,7 +584,7 @@ local function createUI(Compat, State, Actions)
         end)
 
         local gSys = makeGroupbox(right, "Session & Brand", 1)
-        addDropdown(gSys, "Menu Toggle Key", "toggle_key", { "RightShift", "Insert", "F4", "RightControl" })
+        addDropdown(gSys, "Menu Toggle Key", "toggle_key", { "F1", "RightShift", "Insert", "F4", "RightControl" })
         addLiveLabel(gSys, function() return "LA MATANZA // dev h4h4hh4h4hh4" end, true)
         addLiveLabel(gSys, function() return "Executor: " .. Compat.identifyExecutor() end, false)
         addLiveLabel(gSys, function()
@@ -783,14 +779,15 @@ local function createUI(Compat, State, Actions)
             }),
         }, rainbow)
 
-        -- Header Bar (draggable)
+        -- Header Bar (draggable — Active=true so Mouse/Touch capture always works)
         local header = newInst("Frame", {
             Name = "Header",
             Size = UDim2.new(1, 0, 0, 32),
             Position = UDim2.fromOffset(0, 2),
             BackgroundColor3 = P.Sidebar,
             BorderSizePixel = 0,
-            ZIndex = 2,
+            ZIndex = 4,
+            Active = true,
         }, body)
         newInst("Frame", { Size = UDim2.new(1, 0, 0, 1), Position = UDim2.new(0, 0, 1, -1), BackgroundColor3 = P.Border, BorderSizePixel = 0 }, header)
         newInst("Frame", { Size = UDim2.fromOffset(3, 18), Position = UDim2.fromOffset(10, 7), BackgroundColor3 = P.Accent, BorderSizePixel = 0 }, header)
@@ -894,7 +891,7 @@ local function createUI(Compat, State, Actions)
             Position = UDim2.new(0.65, 0, 0, 0),
             BackgroundTransparency = 1,
             Font = Enum.Font.Code,
-            Text = "lamatanza · RightShift hide",
+            Text = "lamatanza · F1 hide",
             TextColor3 = P.Muted,
             TextSize = 11,
             TextXAlignment = Enum.TextXAlignment.Right,

@@ -496,7 +496,7 @@ function Mock.install(opts)
         ScaleType = { Tile = "Tile" },
         UserInputType = { MouseButton1 = "MouseButton1", MouseMovement = "MouseMovement", Touch = "Touch" },
         EasingStyle = { Linear = "Linear" },
-        KeyCode = { RightShift = "RightShift", Insert = "Insert", F4 = "F4", RightControl = "RightControl", W = "W", A = "A", S = "S", D = "D", Space = "Space", LeftControl = "LeftControl" },
+        KeyCode = { F1 = "F1", RightShift = "RightShift", Insert = "Insert", F4 = "F4", RightControl = "RightControl", W = "W", A = "A", S = "S", D = "D", Space = "Space", LeftControl = "LeftControl" },
     }
     env.typeof = function(v)
         if type(v) == "table" and rawget(v, "ClassName") ~= nil then return "Instance" end

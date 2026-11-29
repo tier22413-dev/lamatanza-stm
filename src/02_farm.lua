@@ -12,7 +12,31 @@ local function createFarm(Compat, State, Scanner)
     local cleanTimestamps = {}
     local activeQuad = nil
     local lastSweepRemotePulse = 0
+    local holdingMouse = false
     local tileAttempts = {} -- [Instance] = { count = number, skipUntil = number }
+
+    function F.releaseHold()
+        if holdingMouse then
+            holdingMouse = false
+            if type(mouse1release) == "function" then
+                pcall(mouse1release)
+            end
+        end
+    end
+
+    local function ensureHoldSweep()
+        if type(mouse1press) == "function" then
+            local active = true
+            if type(isrbxactive) == "function" then
+                local ok, r = pcall(isrbxactive)
+                if ok then active = (r == true) end
+            end
+            if active and not holdingMouse then
+                holdingMouse = true
+                pcall(mouse1press)
+            end
+        end
+    end
 
     local function cancelTween()
         if activeTween then
@@ -239,6 +263,7 @@ local function createFarm(Compat, State, Scanner)
         end
 
         Compat.setStatus(State, "Depositing canister...")
+        F.releaseHold()
         cancelTween()
 
         if best then
@@ -276,7 +301,7 @@ local function createFarm(Compat, State, Scanner)
         local waitS = math.max(0.05, (State.cfg.deposit_hold_ms or 450) / 1000)
         local deadline = os.clock() + waitS
         while os.clock() < deadline and State.running do
-            Scanner.refreshStats()
+            Scanner.refreshStats(true)
             if (State.stats.canisterMax > 0 and State.stats.canisterCur <= 0) or State.stats.canisterPct < 5 then
                 break
             end
@@ -366,10 +391,8 @@ local function createFarm(Compat, State, Scanner)
 
     function F.stepOnce()
         if not State.running then return end
-        Scanner.refreshStats()
-        F.updateTelemetry()
 
-        -- Periodic dock maintenance
+        -- Periodic dock maintenance ONLY when explicitly enabled
         local now = os.clock()
         if State.cfg.auto_empty_docks and (now - lastDockScan) >= math.max(1, State.cfg.dock_interval_s) then
             lastDockScan = now
@@ -377,9 +400,13 @@ local function createFarm(Compat, State, Scanner)
         end
 
         if not State.cfg.auto_sweep then
+            F.releaseHold()
             cancelTween()
             return
         end
+
+        Scanner.refreshStats(false)
+        F.updateTelemetry()
 
         -- Check canister threshold before sweeping more (handles both exact cur/max & %-only HUD)
         if State.cfg.auto_deposit and State.stats.canisterPct >= (State.cfg.deposit_pct or 95) and (os.clock() - lastDepositAt) >= 1.5 then
@@ -392,6 +419,7 @@ local function createFarm(Compat, State, Scanner)
             if tool then
                 pcall(function() tool:Activate() end)
             end
+            ensureHoldSweep()
         end
 
         local _, hrp = Scanner.getRootPart()
@@ -455,7 +483,7 @@ local function createFarm(Compat, State, Scanner)
             tileAttempts[tile.part] = nil
         end
         pulseSweepRemote(tile)
-        Scanner.refreshStats()
+        Scanner.refreshStats(true)
         F.updateTelemetry()
     end
 

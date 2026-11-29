@@ -397,8 +397,8 @@ function M.defaultConfig()
         deposit_pct       = 95,              -- empty canister when >= X%
         deposit_hold_ms   = 450,             -- wait/pulse at base pad
         return_after_sell = true,
-        auto_empty_docks  = true,
-        dock_interval_s   = 3.0,
+        auto_empty_docks  = false,
+        dock_interval_s   = 5.0,
 
         -- Auto Upgrades & Shop
         auto_upgrade      = false,
@@ -441,7 +441,7 @@ function M.defaultConfig()
 
         -- UI & Profiles
         menu_visible      = true,
-        toggle_key        = "RightShift",
+        toggle_key        = "F1",
         language          = "ES",
     }
 end

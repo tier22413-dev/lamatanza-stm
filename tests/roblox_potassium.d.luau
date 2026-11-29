@@ -40,3 +40,6 @@ local getnamecallmethod: any = _g.getnamecallmethod
 local checkcaller: any = _g.checkcaller
 local DrawingImmediate: any = _g.DrawingImmediate
 local Drawing: any = _g.Drawing
+local mouse1press: any = _g.mouse1press
+local mouse1release: any = _g.mouse1release
+local isrbxactive: any = _g.isrbxactive

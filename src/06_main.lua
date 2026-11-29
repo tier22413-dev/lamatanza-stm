@@ -33,6 +33,7 @@ local function bootstrap(Modules)
         State.cfg.auto_roll_class = false
         State.cfg.remote_spy = false
 
+        pcall(Farm.releaseHold)
         pcall(PlayerEsp.cleanup)
         for _, conn in ipairs(State.connections) do
             pcall(function() conn:Disconnect() end)
@@ -137,18 +138,18 @@ local function bootstrap(Modules)
     pcall(PlayerEsp.setupAntiAfk)
     pcall(PlayerEsp.setupESP)
 
-    -- Toggle key listener
+    -- Toggle key listener (default F1)
     if UIS then
         Compat.trackConn(State, UIS.InputBegan:Connect(function(inp, gameProcessed)
             if gameProcessed then return end
-            local targetKey = Enum.KeyCode[State.cfg.toggle_key] or Enum.KeyCode.RightShift
+            local targetKey = Enum.KeyCode[State.cfg.toggle_key] or Enum.KeyCode.F1
             if inp.KeyCode == targetKey then
                 ui.toggle()
             end
         end))
     end
 
-    -- Render / Movement / Telemetry Heartbeat
+    -- Render / Movement / Telemetry Heartbeat (lightweight; zero Workspace scans)
     local lastUiTick = 0
     if RunService then
         Compat.trackConn(State, RunService.Heartbeat:Connect(function(dt)
@@ -157,25 +158,34 @@ local function bootstrap(Modules)
                 local instFps = 1 / dt
                 State.stats.fps = State.stats.fps * 0.9 + instFps * 0.1
             end
-            pcall(PlayerEsp.stepMovement, dt)
+            if State.cfg.speed_enabled or State.cfg.vehicle_boost or State.cfg.fly_enabled or State.cfg.noclip then
+                pcall(PlayerEsp.stepMovement, dt)
+            end
 
             local now = os.clock()
-            if now - lastUiTick >= 0.15 then
+            if now - lastUiTick >= 0.35 then
                 lastUiTick = now
-                pcall(ui.updateDynamicLabels)
+                if State.cfg.menu_visible or State.cfg.watermark then
+                    pcall(ui.updateDynamicLabels)
+                end
             end
         end))
     end
 
-    -- Fast Sweep Loop
+    -- Fast Sweep Loop (sleeps cleanly at 0.35s when idle -> zero lag)
     task.spawn(function()
         while State.running do
-            local ok, err = pcall(Farm.stepOnce)
-            if not ok then
-                Compat.setStatus(State, "Sweep err: " .. tostring(err):sub(1, 36))
+            if State.cfg.auto_sweep or State.cfg.auto_empty_docks then
+                local ok, err = pcall(Farm.stepOnce)
+                if not ok then
+                    Compat.setStatus(State, "Sweep err: " .. tostring(err):sub(1, 36))
+                end
+                local waitS = State.cfg.auto_sweep and math.max(0.03, (State.cfg.sweep_delay_ms or 45) / 1000) or 0.5
+                task.wait(waitS)
+            else
+                Farm.releaseHold()
+                task.wait(0.35)
             end
-            local waitS = math.max(0.015, (State.cfg.sweep_delay_ms or 45) / 1000)
-            task.wait(waitS)
         end
     end)
 
@@ -188,16 +198,7 @@ local function bootstrap(Modules)
             if State.cfg.auto_roll_class then
                 pcall(Shop.rollClassOnce)
             end
-            task.wait(math.max(0.4, State.cfg.upgrade_interval or 2.0))
-        end
-    end)
-
-    -- Light Periodic Rescan Loop
-    task.spawn(function()
-        while State.running do
-            task.wait(5)
-            if not State.running then break end
-            pcall(Scanner.scanWorkspace)
+            task.wait(math.max(0.6, State.cfg.upgrade_interval or 2.0))
         end
     end)
 

@@ -407,8 +407,8 @@ function M.defaultConfig()
         deposit_pct       = 95,              -- empty canister when >= X%
         deposit_hold_ms   = 450,             -- wait/pulse at base pad
         return_after_sell = true,
-        auto_empty_docks  = true,
-        dock_interval_s   = 3.0,
+        auto_empty_docks  = false,
+        dock_interval_s   = 5.0,
 
         -- Auto Upgrades & Shop
         auto_upgrade      = false,
@@ -451,7 +451,7 @@ function M.defaultConfig()
 
         -- UI & Profiles
         menu_visible      = true,
-        toggle_key        = "RightShift",
+        toggle_key        = "F1",
         language          = "ES",
     }
 end
@@ -671,6 +671,8 @@ local function createScanner(Compat, State)
 
     local spyHooked = false
     local oldNamecall = nil
+    local lastStatsAt = 0
+    local isScanningWorkspace = false
 
     local function lowerName(inst)
         if not inst or not inst.Name then
@@ -808,7 +810,12 @@ local function createScanner(Compat, State)
         end
     end
 
-    function S.refreshStats()
+    function S.refreshStats(force)
+        local now = os.clock()
+        if not force and (now - lastStatsAt) < 0.45 then
+            return
+        end
+        lastStatsAt = now
         local lp = Players and Players.LocalPlayer
         if not lp then return end
         local st = State.stats
@@ -819,43 +826,45 @@ local function createScanner(Compat, State)
         if char then collectNumericSignals(char, 0, signals) end
         local tool = S.getEquippedTool()
         if tool then collectNumericSignals(tool, 0, signals) end
-        if Workspace then
-            local okAttrs, wattrs = pcall(function() return Workspace:GetAttributes() end)
-            if okAttrs and type(wattrs) == "table" then
-                for k, v in pairs(wattrs) do
-                    if type(v) == "number" then
-                        table.insert(signals, { name = string.lower(tostring(k)), val = v })
-                    end
-                end
-            end
-        end
 
         local foundCanCur, foundCanMax = nil, nil
         local foundCash, foundShards = false, false
         for _, sig in ipairs(signals) do
             local n, v = sig.name, sig.val
-            if type(v) == "number" then
-                if containsAny(n, { "cash", "money", "coin", "bucks" }) then
-                    st.cash = v
-                    foundCash = true
-                elseif containsAny(n, { "shard", "gem" }) then
-                    st.shards = v
-                    foundShards = true
-                elseif containsAny(n, { "maxcanister", "canistermax", "maxcapacity", "maxtank", "capacity", "maxdust" }) then
-                    foundCanMax = v
-                elseif containsAny(n, { "canister", "tank", "dust", "fill", "stored", "cargo" }) and not containsAny(n, { "upgrade", "level", "tier" }) then
-                    foundCanCur = v
-                elseif containsAny(n, { "moonclean", "cleanpercent", "cleanpct", "progress" }) then
-                    st.cleanPct = math.clamp(v <= 1 and v > 0 and (v * 100) or v, 0, 100)
+            if type(v) == "number" and v == v and v < 1e15 then
+                local isNoise = containsAny(n, { "id", "time", "tick", "seed", "color", "hash", "version", "index", "upgrade", "level", "tier", "width", "height", "size", "radius", "speed", "power" })
+                if not isNoise then
+                    if containsAny(n, { "cash", "money", "coin", "bucks" }) then
+                        st.cash = v
+                        foundCash = true
+                    elseif containsAny(n, { "shard", "gem" }) then
+                        st.shards = v
+                        foundShards = true
+                    elseif containsAny(n, { "maxcanister", "canistermax", "maxcapacity", "maxtank", "capacity", "maxdust" }) and v > 0 and v <= 1e9 then
+                        foundCanMax = v
+                    elseif (n == "canister" or n == "tank" or n == "dust" or n == "canisterfill" or n == "tankfill" or n == "stored" or n == "cargo") and v >= 0 and v <= 1e9 then
+                        foundCanCur = v
+                    elseif containsAny(n, { "moonclean", "cleanpercent", "cleanpct" }) then
+                        st.cleanPct = math.clamp(v <= 1 and v > 0 and (v * 100) or v, 0, 100)
+                    end
                 end
             end
         end
 
-        -- Fallback & supplement: inspect PlayerGui labels ("120 / 200", "Cash: $1.2K", "Clean: 34.5%")
+        -- Sanity guard: reject mismatched cur/max pairs (e.g. unrelated large IDs)
+        if foundCanCur ~= nil and foundCanMax ~= nil and foundCanCur > foundCanMax * 1.5 then
+            foundCanCur = nil
+            foundCanMax = nil
+        end
+
+        -- Fallback & supplement: inspect PlayerGui labels ONLY if values weren't found yet
         local pg = Compat.getPlayerGui(lp)
-        if pg then
+        if pg and (foundCanCur == nil or not foundCash or not foundShards) then
+            local scannedLabels = 0
             for _, desc in ipairs(pg:GetDescendants()) do
-                if desc:IsA("TextLabel") and desc.Visible and #desc.Text > 0 and #desc.Text < 64 then
+                if desc:IsA("TextLabel") and desc.Visible and #desc.Text > 0 and #desc.Text < 48 then
+                    scannedLabels = scannedLabels + 1
+                    if scannedLabels > 180 then break end
                     local txt = desc.Text
                     local ltxt = string.lower(txt)
                     local lname = lowerName(desc)
@@ -865,7 +874,7 @@ local function createScanner(Compat, State)
                     if curStr and maxStr and foundCanCur == nil and containsAny(lname .. " " .. pname .. " " .. ltxt, { "canister", "tank", "dust", "cap", "bag", "full" }) then
                         local c = parseCompactNumber(curStr)
                         local m = parseCompactNumber(maxStr)
-                        if c and m and m > 0 then
+                        if c and m and m > 0 and c <= m * 1.5 then
                             foundCanCur = c
                             foundCanMax = m
                         end
@@ -873,11 +882,11 @@ local function createScanner(Compat, State)
                     local pctStr = txt:match("(%d+%.?%d*)%s*%%")
                     if pctStr then
                         local pv = tonumber(pctStr)
-                        if pv then
+                        if pv and pv >= 0 and pv <= 100 then
                             if containsAny(lname .. " " .. ltxt, { "moon", "clean", "sweep", "total" }) then
-                                st.cleanPct = math.clamp(pv, 0, 100)
+                                st.cleanPct = pv
                             elseif containsAny(lname .. " " .. ltxt, { "canister", "tank", "full" }) and foundCanCur == nil then
-                                st.canisterPct = math.clamp(pv, 0, 100)
+                                st.canisterPct = pv
                             end
                         end
                     end
@@ -906,6 +915,10 @@ local function createScanner(Compat, State)
             elseif st.canisterMax > 0 then
                 st.canisterPct = math.clamp((foundCanCur / st.canisterMax) * 100, 0, 100)
             end
+        else
+            st.canisterCur = 0
+            st.canisterMax = 0
+            st.canisterPct = 0
         end
     end
 
@@ -991,8 +1004,9 @@ local function createScanner(Compat, State)
         return string.format("Q(%d,%d)", math.floor(pos.X / 48), math.floor(pos.Z / 48))
     end
 
-    function S.scanWorkspace()
-        if not Workspace then return end
+    function S.scanWorkspace(yieldSafe)
+        if not Workspace or isScanningWorkspace then return end
+        isScanningWorkspace = true
         local newTiles = {}
         local newDeposits = {}
         local newDocks = {}
@@ -1002,7 +1016,16 @@ local function createScanner(Compat, State)
         local _, hrp = S.getRootPart()
         local origin = hrp and hrp.Position or Vector3.new(0, 0, 0)
 
-        for _, inst in ipairs(Workspace:GetDescendants()) do
+        local descList = Workspace:GetDescendants()
+        local maxTiles = 600 -- cap active index so sorting/picking stays < 0.5ms even on 4000-tile moons!
+        for idx, inst in ipairs(descList) do
+            if yieldSafe and (idx % 350 == 0) then
+                task.wait()
+                if not State.running then
+                    isScanningWorkspace = false
+                    return
+                end
+            end
             if inst:IsA("BasePart") and not isPlayerDescendant(inst) then
                 local ln = lowerName(inst)
                 local pn = inst.Parent and lowerName(inst.Parent) or ""
@@ -1049,7 +1072,7 @@ local function createScanner(Compat, State)
                         click = click,
                         hasTouch = hasTouch,
                     })
-                else
+                elseif #newTiles < maxTiles then
                     local isDirty, isGolden = classifyTilePart(inst)
                     if isDirty then
                         table.insert(newTiles, {
@@ -1078,6 +1101,7 @@ local function createScanner(Compat, State)
         elseif #newShops > 0 then
             State.context = "Lobby"
         end
+        isScanningWorkspace = false
     end
 
     function S.scanGameMenus()
@@ -1143,8 +1167,8 @@ local function createScanner(Compat, State)
     end
 
     function S.refreshAll()
-        S.refreshStats()
-        S.scanWorkspace()
+        S.refreshStats(true)
+        S.scanWorkspace(true)
         S.scanGameMenus()
         S.scanRemotes()
     end
@@ -1312,7 +1336,31 @@ local function createFarm(Compat, State, Scanner)
     local cleanTimestamps = {}
     local activeQuad = nil
     local lastSweepRemotePulse = 0
+    local holdingMouse = false
     local tileAttempts = {} -- [Instance] = { count = number, skipUntil = number }
+
+    function F.releaseHold()
+        if holdingMouse then
+            holdingMouse = false
+            if type(mouse1release) == "function" then
+                pcall(mouse1release)
+            end
+        end
+    end
+
+    local function ensureHoldSweep()
+        if type(mouse1press) == "function" then
+            local active = true
+            if type(isrbxactive) == "function" then
+                local ok, r = pcall(isrbxactive)
+                if ok then active = (r == true) end
+            end
+            if active and not holdingMouse then
+                holdingMouse = true
+                pcall(mouse1press)
+            end
+        end
+    end
 
     local function cancelTween()
         if activeTween then
@@ -1539,6 +1587,7 @@ local function createFarm(Compat, State, Scanner)
         end
 
         Compat.setStatus(State, "Depositing canister...")
+        F.releaseHold()
         cancelTween()
 
         if best then
@@ -1576,7 +1625,7 @@ local function createFarm(Compat, State, Scanner)
         local waitS = math.max(0.05, (State.cfg.deposit_hold_ms or 450) / 1000)
         local deadline = os.clock() + waitS
         while os.clock() < deadline and State.running do
-            Scanner.refreshStats()
+            Scanner.refreshStats(true)
             if (State.stats.canisterMax > 0 and State.stats.canisterCur <= 0) or State.stats.canisterPct < 5 then
                 break
             end
@@ -1666,10 +1715,8 @@ local function createFarm(Compat, State, Scanner)
 
     function F.stepOnce()
         if not State.running then return end
-        Scanner.refreshStats()
-        F.updateTelemetry()
 
-        -- Periodic dock maintenance
+        -- Periodic dock maintenance ONLY when explicitly enabled
         local now = os.clock()
         if State.cfg.auto_empty_docks and (now - lastDockScan) >= math.max(1, State.cfg.dock_interval_s) then
             lastDockScan = now
@@ -1677,9 +1724,13 @@ local function createFarm(Compat, State, Scanner)
         end
 
         if not State.cfg.auto_sweep then
+            F.releaseHold()
             cancelTween()
             return
         end
+
+        Scanner.refreshStats(false)
+        F.updateTelemetry()
 
         -- Check canister threshold before sweeping more (handles both exact cur/max & %-only HUD)
         if State.cfg.auto_deposit and State.stats.canisterPct >= (State.cfg.deposit_pct or 95) and (os.clock() - lastDepositAt) >= 1.5 then
@@ -1692,6 +1743,7 @@ local function createFarm(Compat, State, Scanner)
             if tool then
                 pcall(function() tool:Activate() end)
             end
+            ensureHoldSweep()
         end
 
         local _, hrp = Scanner.getRootPart()
@@ -1755,7 +1807,7 @@ local function createFarm(Compat, State, Scanner)
             tileAttempts[tile.part] = nil
         end
         pulseSweepRemote(tile)
-        Scanner.refreshStats()
+        Scanner.refreshStats(true)
         F.updateTelemetry()
     end
 
@@ -2718,14 +2770,15 @@ local function createUI(Compat, State, Actions)
             Text = "",
             AutoButtonColor = false,
         }, holder)
-        stroke(btn, P.Border, 1)
-        newInst("UIGradient", {
-            Rotation = 90,
-            Color = ColorSequence.new({
-                ColorSequenceKeypoint.new(0, P.Panel),
-                ColorSequenceKeypoint.new(1, P.PanelBottom),
-            }),
-        }, btn)
+        local st = stroke(btn, P.Border, 1)
+        Compat.trackConn(State, btn.MouseEnter:Connect(function()
+            btn.BackgroundColor3 = P.PanelHover
+            st.Color = P.Accent
+        end))
+        Compat.trackConn(State, btn.MouseLeave:Connect(function()
+            btn.BackgroundColor3 = P.Panel
+            st.Color = P.Border
+        end))
 
         local function sync()
             btn.Text = tostring(State.cfg[cfgKey] or options[1]) .. "  ▾"
@@ -2762,13 +2815,6 @@ local function createUI(Compat, State, Actions)
             AutoButtonColor = false,
         }, parent)
         local st = stroke(btn, primary and P.AccentDark or P.Border, 1)
-        newInst("UIGradient", {
-            Rotation = 90,
-            Color = ColorSequence.new({
-                ColorSequenceKeypoint.new(0, P.Panel),
-                ColorSequenceKeypoint.new(1, P.PanelBottom),
-            }),
-        }, btn)
 
         if primary then
             newInst("Frame", {
@@ -2780,9 +2826,11 @@ local function createUI(Compat, State, Actions)
         end
 
         Compat.trackConn(State, btn.MouseEnter:Connect(function()
+            btn.BackgroundColor3 = P.PanelHover
             st.Color = P.Accent
         end))
         Compat.trackConn(State, btn.MouseLeave:Connect(function()
+            btn.BackgroundColor3 = P.Panel
             st.Color = primary and P.AccentDark or P.Border
         end))
         Compat.trackConn(State, btn.MouseButton1Click:Connect(function()
@@ -3001,7 +3049,7 @@ local function createUI(Compat, State, Actions)
         end)
 
         local gSys = makeGroupbox(right, "Session & Brand", 1)
-        addDropdown(gSys, "Menu Toggle Key", "toggle_key", { "RightShift", "Insert", "F4", "RightControl" })
+        addDropdown(gSys, "Menu Toggle Key", "toggle_key", { "F1", "RightShift", "Insert", "F4", "RightControl" })
         addLiveLabel(gSys, function() return "LA MATANZA // dev h4h4hh4h4hh4" end, true)
         addLiveLabel(gSys, function() return "Executor: " .. Compat.identifyExecutor() end, false)
         addLiveLabel(gSys, function()
@@ -3196,14 +3244,15 @@ local function createUI(Compat, State, Actions)
             }),
         }, rainbow)
 
-        -- Header Bar (draggable)
+        -- Header Bar (draggable — Active=true so Mouse/Touch capture always works)
         local header = newInst("Frame", {
             Name = "Header",
             Size = UDim2.new(1, 0, 0, 32),
             Position = UDim2.fromOffset(0, 2),
             BackgroundColor3 = P.Sidebar,
             BorderSizePixel = 0,
-            ZIndex = 2,
+            ZIndex = 4,
+            Active = true,
         }, body)
         newInst("Frame", { Size = UDim2.new(1, 0, 0, 1), Position = UDim2.new(0, 0, 1, -1), BackgroundColor3 = P.Border, BorderSizePixel = 0 }, header)
         newInst("Frame", { Size = UDim2.fromOffset(3, 18), Position = UDim2.fromOffset(10, 7), BackgroundColor3 = P.Accent, BorderSizePixel = 0 }, header)
@@ -3307,7 +3356,7 @@ local function createUI(Compat, State, Actions)
             Position = UDim2.new(0.65, 0, 0, 0),
             BackgroundTransparency = 1,
             Font = Enum.Font.Code,
-            Text = "lamatanza · RightShift hide",
+            Text = "lamatanza · F1 hide",
             TextColor3 = P.Muted,
             TextSize = 11,
             TextXAlignment = Enum.TextXAlignment.Right,
@@ -3450,6 +3499,7 @@ local function bootstrap(Modules)
         State.cfg.auto_roll_class = false
         State.cfg.remote_spy = false
 
+        pcall(Farm.releaseHold)
         pcall(PlayerEsp.cleanup)
         for _, conn in ipairs(State.connections) do
             pcall(function() conn:Disconnect() end)
@@ -3554,18 +3604,18 @@ local function bootstrap(Modules)
     pcall(PlayerEsp.setupAntiAfk)
     pcall(PlayerEsp.setupESP)
 
-    -- Toggle key listener
+    -- Toggle key listener (default F1)
     if UIS then
         Compat.trackConn(State, UIS.InputBegan:Connect(function(inp, gameProcessed)
             if gameProcessed then return end
-            local targetKey = Enum.KeyCode[State.cfg.toggle_key] or Enum.KeyCode.RightShift
+            local targetKey = Enum.KeyCode[State.cfg.toggle_key] or Enum.KeyCode.F1
             if inp.KeyCode == targetKey then
                 ui.toggle()
             end
         end))
     end
 
-    -- Render / Movement / Telemetry Heartbeat
+    -- Render / Movement / Telemetry Heartbeat (lightweight; zero Workspace scans)
     local lastUiTick = 0
     if RunService then
         Compat.trackConn(State, RunService.Heartbeat:Connect(function(dt)
@@ -3574,25 +3624,34 @@ local function bootstrap(Modules)
                 local instFps = 1 / dt
                 State.stats.fps = State.stats.fps * 0.9 + instFps * 0.1
             end
-            pcall(PlayerEsp.stepMovement, dt)
+            if State.cfg.speed_enabled or State.cfg.vehicle_boost or State.cfg.fly_enabled or State.cfg.noclip then
+                pcall(PlayerEsp.stepMovement, dt)
+            end
 
             local now = os.clock()
-            if now - lastUiTick >= 0.15 then
+            if now - lastUiTick >= 0.35 then
                 lastUiTick = now
-                pcall(ui.updateDynamicLabels)
+                if State.cfg.menu_visible or State.cfg.watermark then
+                    pcall(ui.updateDynamicLabels)
+                end
             end
         end))
     end
 
-    -- Fast Sweep Loop
+    -- Fast Sweep Loop (sleeps cleanly at 0.35s when idle -> zero lag)
     task.spawn(function()
         while State.running do
-            local ok, err = pcall(Farm.stepOnce)
-            if not ok then
-                Compat.setStatus(State, "Sweep err: " .. tostring(err):sub(1, 36))
+            if State.cfg.auto_sweep or State.cfg.auto_empty_docks then
+                local ok, err = pcall(Farm.stepOnce)
+                if not ok then
+                    Compat.setStatus(State, "Sweep err: " .. tostring(err):sub(1, 36))
+                end
+                local waitS = State.cfg.auto_sweep and math.max(0.03, (State.cfg.sweep_delay_ms or 45) / 1000) or 0.5
+                task.wait(waitS)
+            else
+                Farm.releaseHold()
+                task.wait(0.35)
             end
-            local waitS = math.max(0.015, (State.cfg.sweep_delay_ms or 45) / 1000)
-            task.wait(waitS)
         end
     end)
 
@@ -3605,16 +3664,7 @@ local function bootstrap(Modules)
             if State.cfg.auto_roll_class then
                 pcall(Shop.rollClassOnce)
             end
-            task.wait(math.max(0.4, State.cfg.upgrade_interval or 2.0))
-        end
-    end)
-
-    -- Light Periodic Rescan Loop
-    task.spawn(function()
-        while State.running do
-            task.wait(5)
-            if not State.running then break end
-            pcall(Scanner.scanWorkspace)
+            task.wait(math.max(0.6, State.cfg.upgrade_interval or 2.0))
         end
     end)
 

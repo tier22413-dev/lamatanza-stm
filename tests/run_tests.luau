@@ -100,10 +100,10 @@ check("DrawingImmediate ESP painted markers", world.getPaintDraws() > 0, "draws=
 world.lp.Idled:Fire()
 check("Anti-AFK VirtualUser triggered", world.VirtualUser._captures == 1 and world.VirtualUser._clicks == 1)
 
-world.UIS.InputBegan:Fire({ KeyCode = Enum.KeyCode.RightShift }, false)
-check("RightShift toggles Menu visibility OFF", mainWin.Visible == false)
-world.UIS.InputBegan:Fire({ KeyCode = Enum.KeyCode.RightShift }, false)
-check("RightShift toggles Menu visibility ON", mainWin.Visible == true)
+world.UIS.InputBegan:Fire({ KeyCode = Enum.KeyCode.F1 }, false)
+check("F1 toggles Menu visibility OFF", mainWin.Visible == false)
+world.UIS.InputBegan:Fire({ KeyCode = Enum.KeyCode.F1 }, false)
+check("F1 toggles Menu visibility ON", mainWin.Visible == true)
 
 -- 9. Config Save / Load Round-Trip
 api.State.cfg.walk_speed = 88

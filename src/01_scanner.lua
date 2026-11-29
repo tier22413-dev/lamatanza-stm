@@ -19,6 +19,8 @@ local function createScanner(Compat, State)
 
     local spyHooked = false
     local oldNamecall = nil
+    local lastStatsAt = 0
+    local isScanningWorkspace = false
 
     local function lowerName(inst)
         if not inst or not inst.Name then
@@ -156,7 +158,12 @@ local function createScanner(Compat, State)
         end
     end
 
-    function S.refreshStats()
+    function S.refreshStats(force)
+        local now = os.clock()
+        if not force and (now - lastStatsAt) < 0.45 then
+            return
+        end
+        lastStatsAt = now
         local lp = Players and Players.LocalPlayer
         if not lp then return end
         local st = State.stats
@@ -167,43 +174,45 @@ local function createScanner(Compat, State)
         if char then collectNumericSignals(char, 0, signals) end
         local tool = S.getEquippedTool()
         if tool then collectNumericSignals(tool, 0, signals) end
-        if Workspace then
-            local okAttrs, wattrs = pcall(function() return Workspace:GetAttributes() end)
-            if okAttrs and type(wattrs) == "table" then
-                for k, v in pairs(wattrs) do
-                    if type(v) == "number" then
-                        table.insert(signals, { name = string.lower(tostring(k)), val = v })
-                    end
-                end
-            end
-        end
 
         local foundCanCur, foundCanMax = nil, nil
         local foundCash, foundShards = false, false
         for _, sig in ipairs(signals) do
             local n, v = sig.name, sig.val
-            if type(v) == "number" then
-                if containsAny(n, { "cash", "money", "coin", "bucks" }) then
-                    st.cash = v
-                    foundCash = true
-                elseif containsAny(n, { "shard", "gem" }) then
-                    st.shards = v
-                    foundShards = true
-                elseif containsAny(n, { "maxcanister", "canistermax", "maxcapacity", "maxtank", "capacity", "maxdust" }) then
-                    foundCanMax = v
-                elseif containsAny(n, { "canister", "tank", "dust", "fill", "stored", "cargo" }) and not containsAny(n, { "upgrade", "level", "tier" }) then
-                    foundCanCur = v
-                elseif containsAny(n, { "moonclean", "cleanpercent", "cleanpct", "progress" }) then
-                    st.cleanPct = math.clamp(v <= 1 and v > 0 and (v * 100) or v, 0, 100)
+            if type(v) == "number" and v == v and v < 1e15 then
+                local isNoise = containsAny(n, { "id", "time", "tick", "seed", "color", "hash", "version", "index", "upgrade", "level", "tier", "width", "height", "size", "radius", "speed", "power" })
+                if not isNoise then
+                    if containsAny(n, { "cash", "money", "coin", "bucks" }) then
+                        st.cash = v
+                        foundCash = true
+                    elseif containsAny(n, { "shard", "gem" }) then
+                        st.shards = v
+                        foundShards = true
+                    elseif containsAny(n, { "maxcanister", "canistermax", "maxcapacity", "maxtank", "capacity", "maxdust" }) and v > 0 and v <= 1e9 then
+                        foundCanMax = v
+                    elseif (n == "canister" or n == "tank" or n == "dust" or n == "canisterfill" or n == "tankfill" or n == "stored" or n == "cargo") and v >= 0 and v <= 1e9 then
+                        foundCanCur = v
+                    elseif containsAny(n, { "moonclean", "cleanpercent", "cleanpct" }) then
+                        st.cleanPct = math.clamp(v <= 1 and v > 0 and (v * 100) or v, 0, 100)
+                    end
                 end
             end
         end
 
-        -- Fallback & supplement: inspect PlayerGui labels ("120 / 200", "Cash: $1.2K", "Clean: 34.5%")
+        -- Sanity guard: reject mismatched cur/max pairs (e.g. unrelated large IDs)
+        if foundCanCur ~= nil and foundCanMax ~= nil and foundCanCur > foundCanMax * 1.5 then
+            foundCanCur = nil
+            foundCanMax = nil
+        end
+
+        -- Fallback & supplement: inspect PlayerGui labels ONLY if values weren't found yet
         local pg = Compat.getPlayerGui(lp)
-        if pg then
+        if pg and (foundCanCur == nil or not foundCash or not foundShards) then
+            local scannedLabels = 0
             for _, desc in ipairs(pg:GetDescendants()) do
-                if desc:IsA("TextLabel") and desc.Visible and #desc.Text > 0 and #desc.Text < 64 then
+                if desc:IsA("TextLabel") and desc.Visible and #desc.Text > 0 and #desc.Text < 48 then
+                    scannedLabels = scannedLabels + 1
+                    if scannedLabels > 180 then break end
                     local txt = desc.Text
                     local ltxt = string.lower(txt)
                     local lname = lowerName(desc)
@@ -213,7 +222,7 @@ local function createScanner(Compat, State)
                     if curStr and maxStr and foundCanCur == nil and containsAny(lname .. " " .. pname .. " " .. ltxt, { "canister", "tank", "dust", "cap", "bag", "full" }) then
                         local c = parseCompactNumber(curStr)
                         local m = parseCompactNumber(maxStr)
-                        if c and m and m > 0 then
+                        if c and m and m > 0 and c <= m * 1.5 then
                             foundCanCur = c
                             foundCanMax = m
                         end
@@ -221,11 +230,11 @@ local function createScanner(Compat, State)
                     local pctStr = txt:match("(%d+%.?%d*)%s*%%")
                     if pctStr then
                         local pv = tonumber(pctStr)
-                        if pv then
+                        if pv and pv >= 0 and pv <= 100 then
                             if containsAny(lname .. " " .. ltxt, { "moon", "clean", "sweep", "total" }) then
-                                st.cleanPct = math.clamp(pv, 0, 100)
+                                st.cleanPct = pv
                             elseif containsAny(lname .. " " .. ltxt, { "canister", "tank", "full" }) and foundCanCur == nil then
-                                st.canisterPct = math.clamp(pv, 0, 100)
+                                st.canisterPct = pv
                             end
                         end
                     end
@@ -254,6 +263,10 @@ local function createScanner(Compat, State)
             elseif st.canisterMax > 0 then
                 st.canisterPct = math.clamp((foundCanCur / st.canisterMax) * 100, 0, 100)
             end
+        else
+            st.canisterCur = 0
+            st.canisterMax = 0
+            st.canisterPct = 0
         end
     end
 
@@ -339,8 +352,9 @@ local function createScanner(Compat, State)
         return string.format("Q(%d,%d)", math.floor(pos.X / 48), math.floor(pos.Z / 48))
     end
 
-    function S.scanWorkspace()
-        if not Workspace then return end
+    function S.scanWorkspace(yieldSafe)
+        if not Workspace or isScanningWorkspace then return end
+        isScanningWorkspace = true
         local newTiles = {}
         local newDeposits = {}
         local newDocks = {}
@@ -350,7 +364,16 @@ local function createScanner(Compat, State)
         local _, hrp = S.getRootPart()
         local origin = hrp and hrp.Position or Vector3.new(0, 0, 0)
 
-        for _, inst in ipairs(Workspace:GetDescendants()) do
+        local descList = Workspace:GetDescendants()
+        local maxTiles = 600 -- cap active index so sorting/picking stays < 0.5ms even on 4000-tile moons!
+        for idx, inst in ipairs(descList) do
+            if yieldSafe and (idx % 350 == 0) then
+                task.wait()
+                if not State.running then
+                    isScanningWorkspace = false
+                    return
+                end
+            end
             if inst:IsA("BasePart") and not isPlayerDescendant(inst) then
                 local ln = lowerName(inst)
                 local pn = inst.Parent and lowerName(inst.Parent) or ""
@@ -397,7 +420,7 @@ local function createScanner(Compat, State)
                         click = click,
                         hasTouch = hasTouch,
                     })
-                else
+                elseif #newTiles < maxTiles then
                     local isDirty, isGolden = classifyTilePart(inst)
                     if isDirty then
                         table.insert(newTiles, {
@@ -426,6 +449,7 @@ local function createScanner(Compat, State)
         elseif #newShops > 0 then
             State.context = "Lobby"
         end
+        isScanningWorkspace = false
     end
 
     function S.scanGameMenus()
@@ -491,8 +515,8 @@ local function createScanner(Compat, State)
     end
 
     function S.refreshAll()
-        S.refreshStats()
-        S.scanWorkspace()
+        S.refreshStats(true)
+        S.scanWorkspace(true)
         S.scanGameMenus()
         S.scanRemotes()
     end
