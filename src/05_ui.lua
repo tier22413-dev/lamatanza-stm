@@ -507,7 +507,19 @@ local function createUI(Compat, State, Actions)
     end
 
     local function buildTabPlayer(left, right)
-        local gMov = makeGroupbox(left, "Movement & Rover Boost", 1)
+        local gAuto = makeGroupbox(left, "Auto 100% Moon (Full Loop)", 1)
+        addToggle(gAuto, "AUTO 100% MOON (Farm->Sell->Upg)", "auto_100_moon", function(on)
+            ui.toast(on and "Auto 100% Moon STARTED" or "Auto 100% Moon stopped", false)
+        end)
+        addToggle(gAuto, "Auto Collect ShardDrops", "auto_collect_shards")
+        addButton(gAuto, "Collect ShardDrops Now", true, function() Actions.collectShardsNow() end)
+        addLiveLabel(gAuto, function()
+            return "FSM: " .. tostring(State.stats.actionStatus)
+        end, true)
+
+        local gMov = makeGroupbox(left, "Tool, Movement & Rover Speed", 2)
+        addToggle(gMov, "Fast Speed While Sweeping (Tool)", "sweep_speed_boost")
+        addSlider(gMov, "Sweep Tool Speed", "sweep_speed_val", 16, 180, 2, "")
         addToggle(gMov, "Custom WalkSpeed & Jump", "speed_enabled")
         addSlider(gMov, "WalkSpeed", "walk_speed", 16, 200, 2, "")
         addSlider(gMov, "JumpPower", "jump_power", 30, 180, 5, "")
@@ -901,7 +913,7 @@ local function createUI(Compat, State, Actions)
             { name = "FARM",     build = buildTabFarm },
             { name = "UPGRADES", build = buildTabUpgrades },
             { name = "VISUALS",  build = buildTabVisuals },
-            { name = "PLAYER",   build = buildTabPlayer },
+            { name = "MISC",     build = buildTabPlayer },
             { name = "SCANNER",  build = buildTabScanner },
             { name = "CONFIG",   build = buildTabConfig },
         }

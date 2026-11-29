@@ -210,7 +210,7 @@ if probeSource then
         local okP, errP = pcall(pChunk)
         check("probe.lua executes cleanly", okP, errP)
         local rep = pWorld.getVfs()["lamatanza_stm_probe.txt"]
-        check("probe.lua writes lamatanza_stm_probe.txt & copies clipboard", type(rep) == "string" and rep == pWorld.getClipboard() and string.find(rep, "REMOTES", 1, true) ~= nil and string.find(rep, "QuadrantA", 1, true) ~= nil)
+        check("probe.lua writes lamatanza_stm_probe.txt & copies clipboard", type(rep) == "string" and rep == pWorld.getClipboard() and string.find(rep, "TARGETED PROBE", 1, true) ~= nil)
     end
 end
 

@@ -9,13 +9,27 @@ local function createScanner(Compat, State)
     local Players           = Compat.service("Players")
     local ReplicatedStorage = Compat.service("ReplicatedStorage")
 
-    S.tiles      = {} -- { { part = BasePart, pos = Vector3, quad = string, golden = bool, special = bool, dist = number } }
-    S.deposits   = {} -- { { part = BasePart, prompt = ProximityPrompt?, click = ClickDetector?, hasTouch = bool, name = string } }
-    S.docks      = {} -- { { obj = Instance, part = BasePart, prompt = ProximityPrompt?, click = ClickDetector?, name = string, kind = string } }
-    S.shops      = {} -- { { obj = Instance, part = BasePart, prompt = ProximityPrompt?, click = ClickDetector?, name = string } }
-    S.gameMenus  = {} -- { { name = string, gui = Instance, toggleTarget = Instance? } }
-    S.remotes    = {} -- { { inst = RemoteEvent|RemoteFunction, role = string, path = string } }
-    S.specials   = {} -- meteors, shards, crates, golden items
+    S.tiles          = {} -- dirty tiles from Workspace.DustClient (or fallback)
+    S.deposits       = {} -- foot deposit pads (IntakePad / IntakeZone)
+    S.vehicleUploads = {} -- vehicle unload bays (Bay1..4.UnloadZone / VehicleBay.Unload)
+    S.docks          = {} -- BasketHeaps / RobotsLocal / Drone docks
+    S.shops          = {} -- ToolShelf / Upgrade kiosks
+    S.gameMenus      = {} -- PlayerGui ScreenGuis
+    S.remotes        = {} -- ReplicatedStorage remotes
+    S.specials       = {} -- Workspace.ShardDrops + golden tiles
+    S.stmRemotes     = {  -- Direct references to verified Sweep The Moon remotes
+        stroke        = nil,
+        strokes       = nil,
+        vehicleStroke = nil,
+        snapshot      = nil,
+        emptyOutSet   = nil,
+        takeDust      = nil,
+        moonStatsRead = nil,
+        uiOpenScreen  = nil,
+        uiScreenAct   = nil,
+        passSelling   = nil,
+        classStar     = nil,
+    }
 
     local spyHooked = false
     local oldNamecall = nil
@@ -278,8 +292,12 @@ local function createScanner(Compat, State)
         local gpName = (part.Parent and part.Parent.Parent) and lowerName(part.Parent.Parent) or ""
         local fullLower = gpName .. " " .. parentName .. " " .. pname
 
-        -- Skip obvious structural/base/shop geometry
-        if containsAny(fullLower, { "baseplate", "spawn", "barrier", "invisiblewall", "deposit", "shop", "upgrade", "kiosk", "lobby", "class", "garage", "wheel", "seat" }) then
+        -- Skip obvious structural/base/shop/decoration geometry (including DustBackdrop!)
+        if containsAny(fullLower, {
+            "baseplate", "spawn", "barrier", "invisiblewall", "deposit", "shop", "upgrade", "kiosk",
+            "lobby", "class", "garage", "wheel", "seat", "backdrop", "dustbackdrop", "sign", "board",
+            "flap", "duct", "glow", "stilt", "beam", "chevron", "plinth", "conveyor", "belt", "ghost", "stub"
+        }) then
             return false, false
         end
 
@@ -357,79 +375,38 @@ local function createScanner(Compat, State)
         isScanningWorkspace = true
         local newTiles = {}
         local newDeposits = {}
+        local newVehUploads = {}
         local newDocks = {}
         local newShops = {}
         local newSpecials = {}
 
         local _, hrp = S.getRootPart()
         local origin = hrp and hrp.Position or Vector3.new(0, 0, 0)
+        local maxTiles = 600
 
-        local descList = Workspace:GetDescendants()
-        local maxTiles = 600 -- cap active index so sorting/picking stays < 0.5ms even on 4000-tile moons!
-        for idx, inst in ipairs(descList) do
-            if yieldSafe and (idx % 350 == 0) then
-                task.wait()
-                if not State.running then
-                    isScanningWorkspace = false
-                    return
+        -- 1) Dedicated Sweep The Moon folders first (fast & exact — ignores DustBackdrop/deco!)
+        local dustClient = Workspace:FindFirstChild("DustClient")
+        if dustClient then
+            local dList = dustClient:GetDescendants()
+            for idx, inst in ipairs(dList) do
+                if yieldSafe and (idx % 350 == 0) then
+                    task.wait()
+                    if not State.running then
+                        isScanningWorkspace = false
+                        return
+                    end
                 end
-            end
-            if inst:IsA("BasePart") and not isPlayerDescendant(inst) then
-                local ln = lowerName(inst)
-                local pn = inst.Parent and lowerName(inst.Parent) or ""
-                local combo = pn .. " " .. ln
-                local prompt = inst:FindFirstChildOfClass("ProximityPrompt") or (inst.Parent and inst.Parent:FindFirstChildOfClass("ProximityPrompt"))
-                local click = inst:FindFirstChildOfClass("ClickDetector") or (inst.Parent and inst.Parent:FindFirstChildOfClass("ClickDetector"))
-                local hasTouch = inst:FindFirstChildOfClass("TouchTransmitter") ~= nil
-
-                if containsAny(combo, { "deposit", "sell", "unload", "intake", "dropoff", "drop_off", "empty", "dump" })
-                    and not containsAny(combo, { "robot", "dock", "drone", "hive" }) then
-                    table.insert(newDeposits, {
-                        part = inst,
-                        prompt = prompt,
-                        click = click,
-                        hasTouch = hasTouch,
-                        name = inst.Parent and inst.Parent ~= Workspace and (inst.Parent.Name .. "." .. inst.Name) or inst.Name,
-                    })
-                elseif containsAny(combo, { "dock", "drone", "hive", "mite", "collector", "robotstation", "robot_station" })
-                    and (prompt or click or hasTouch or containsAny(ln, { "pad", "collect", "part", "hitbox", "trigger", "zone", "station", "dock" })) then
-                    table.insert(newDocks, {
-                        obj = inst.Parent or inst,
-                        part = inst,
-                        prompt = prompt,
-                        click = click,
-                        hasTouch = hasTouch,
-                        name = inst.Parent and inst.Parent ~= Workspace and inst.Parent.Name or inst.Name,
-                    })
-                elseif containsAny(combo, { "upgrade", "shop", "brush", "canister", "garage", "rover", "sweeper", "class", "roll" })
-                    and (prompt or click or hasTouch or containsAny(ln, { "pad", "ring", "trigger", "kiosk", "zone", "button" })) then
-                    table.insert(newShops, {
-                        obj = inst.Parent or inst,
-                        part = inst,
-                        prompt = prompt,
-                        click = click,
-                        hasTouch = hasTouch,
-                        name = inst.Parent and inst.Parent ~= Workspace and inst.Parent.Name or inst.Name,
-                    })
-                elseif containsAny(combo, { "shard", "meteor", "crate", "gem" }) and inst.Size.Magnitude < 45 then
-                    table.insert(newSpecials, {
-                        part = inst,
-                        pos = inst.Position,
-                        name = inst.Name,
-                        prompt = prompt,
-                        click = click,
-                        hasTouch = hasTouch,
-                    })
-                elseif #newTiles < maxTiles then
+                if #newTiles >= maxTiles then break end
+                if inst:IsA("BasePart") and inst.Transparency < 0.95 then
                     local isDirty, isGolden = classifyTilePart(inst)
-                    if isDirty then
+                    if isDirty or (inst.Size.X <= 80 and inst.Size.Z <= 80 and inst.Size.X >= 0.3) then
                         table.insert(newTiles, {
                             part = inst,
                             pos = inst.Position,
                             quad = computeQuadrantKey(inst),
                             golden = isGolden,
-                            prompt = prompt,
-                            click = click,
+                            prompt = inst:FindFirstChildOfClass("ProximityPrompt"),
+                            click = inst:FindFirstChildOfClass("ClickDetector"),
                             dist = (inst.Position - origin).Magnitude,
                         })
                     end
@@ -437,14 +414,142 @@ local function createScanner(Compat, State)
             end
         end
 
-        S.tiles    = newTiles
-        S.deposits = newDeposits
-        S.docks    = newDocks
-        S.shops    = newShops
-        S.specials = newSpecials
+        -- 2) ShardDrops (exact folder from Sweep The Moon)
+        local shardDrops = Workspace:FindFirstChild("ShardDrops")
+        if shardDrops then
+            for _, inst in ipairs(shardDrops:GetDescendants()) do
+                if inst:IsA("BasePart") and inst.Transparency < 0.98 then
+                    table.insert(newSpecials, {
+                        part = inst,
+                        pos = inst.Position,
+                        name = "Shard:" .. inst.Name,
+                        prompt = inst:FindFirstChildOfClass("ProximityPrompt"),
+                        click = inst:FindFirstChildOfClass("ClickDetector"),
+                        hasTouch = inst:FindFirstChildOfClass("TouchTransmitter") ~= nil,
+                        isShard = true,
+                    })
+                end
+            end
+        end
+
+        -- 3) BasketHeaps & RobotsLocal (real Sweep The Moon robot/basket containers)
+        for _, fName in ipairs({ "BasketHeaps", "RobotsLocal" }) do
+            local folder = Workspace:FindFirstChild(fName)
+            if folder then
+                for _, inst in ipairs(folder:GetDescendants()) do
+                    if inst:IsA("BasePart") then
+                        local prompt = inst:FindFirstChildOfClass("ProximityPrompt") or (inst.Parent and inst.Parent:FindFirstChildOfClass("ProximityPrompt"))
+                        local click = inst:FindFirstChildOfClass("ClickDetector") or (inst.Parent and inst.Parent:FindFirstChildOfClass("ClickDetector"))
+                        local hasTouch = inst:FindFirstChildOfClass("TouchTransmitter") ~= nil
+                        if prompt or click or hasTouch then
+                            table.insert(newDocks, {
+                                obj = inst.Parent or inst,
+                                part = inst,
+                                prompt = prompt,
+                                click = click,
+                                hasTouch = hasTouch,
+                                name = fName .. "." .. (inst.Parent and inst.Parent.Name or inst.Name),
+                            })
+                        end
+                    end
+                end
+            end
+        end
+
+        -- 4) Scan remaining key Workspace roots for IntakePad / UnloadZone / ToolShelf / fallback tiles
+        local skipRoots = {
+            Terrain = true, Camera = true, DustBackdrop = true, LineStilts = true,
+            PowerBeams = true, IntakeMarks = true, IntakeBoards = true, WorldPops = true,
+            ConveyorGhost = true, ConveyorStub = true, BrushVisuals = true, BuildToolVisuals = true,
+            BuildGroundGrid = true, BackCanisters = true, DustClient = true, ShardDrops = true,
+            BasketHeaps = true, RobotsLocal = true,
+        }
+        local scanned = 0
+        for _, top in ipairs(Workspace:GetChildren()) do
+            if not skipRoots[top.Name] and not isPlayerDescendant(top) then
+                local list = top:GetDescendants()
+                table.insert(list, top)
+                for _, inst in ipairs(list) do
+                    scanned = scanned + 1
+                    if yieldSafe and (scanned % 350 == 0) then
+                        task.wait()
+                        if not State.running then
+                            isScanningWorkspace = false
+                            return
+                        end
+                    end
+                    if inst:IsA("BasePart") and not isPlayerDescendant(inst) then
+                        local ln = lowerName(inst)
+                        local pn = inst.Parent and lowerName(inst.Parent) or ""
+                        local combo = pn .. " " .. ln
+                        local prompt = inst:FindFirstChildOfClass("ProximityPrompt") or (inst.Parent and inst.Parent:FindFirstChildOfClass("ProximityPrompt"))
+                        local click = inst:FindFirstChildOfClass("ClickDetector") or (inst.Parent and inst.Parent:FindFirstChildOfClass("ClickDetector"))
+                        local hasTouch = inst:FindFirstChildOfClass("TouchTransmitter") ~= nil
+
+                        -- Exact Sweep The Moon foot deposit pads (IntakePad / IntakeZone / DepositRing) — exclude signs/flaps/ducts!
+                        local isDeco = containsAny(combo, { "sign", "board", "flap", "duct", "flow", "glow", "grate", "static", "roof", "wall", "floor", "mouth" })
+                        if not isDeco and (ln == "intakepad" or ln == "intakezone" or containsAny(ln, { "depositring", "depositpad", "sellpad", "sellring" })) then
+                            table.insert(newDeposits, {
+                                part = inst,
+                                prompt = prompt,
+                                click = click,
+                                hasTouch = hasTouch,
+                                name = (inst.Parent and inst.Parent.Name or "") .. "." .. inst.Name,
+                            })
+                        elseif not isDeco and (ln == "unloadzone" or (containsAny(pn, { "vehiclebay", "bay" }) and containsAny(ln, { "unload" }))) then
+                            table.insert(newVehUploads, {
+                                part = inst,
+                                prompt = prompt,
+                                click = click,
+                                hasTouch = hasTouch,
+                                name = (inst.Parent and inst.Parent.Name or "") .. "." .. inst.Name,
+                            })
+                        elseif not isDeco and containsAny(combo, { "dock", "drone", "hive", "mite", "robotstation" }) and (prompt or click or hasTouch) then
+                            table.insert(newDocks, {
+                                obj = inst.Parent or inst,
+                                part = inst,
+                                prompt = prompt,
+                                click = click,
+                                hasTouch = hasTouch,
+                                name = inst.Parent and inst.Parent.Name or inst.Name,
+                            })
+                        elseif not isDeco and containsAny(combo, { "toolshelf", "upgrade", "shop", "garage", "class", "roll" }) and (prompt or click or hasTouch or containsAny(ln, { "pad", "kiosk", "shelf", "zone" })) then
+                            table.insert(newShops, {
+                                obj = inst.Parent or inst,
+                                part = inst,
+                                prompt = prompt,
+                                click = click,
+                                hasTouch = hasTouch,
+                                name = inst.Parent and inst.Parent.Name or inst.Name,
+                            })
+                        elseif not dustClient and #newTiles < maxTiles then
+                            local isDirty, isGolden = classifyTilePart(inst)
+                            if isDirty then
+                                table.insert(newTiles, {
+                                    part = inst,
+                                    pos = inst.Position,
+                                    quad = computeQuadrantKey(inst),
+                                    golden = isGolden,
+                                    prompt = prompt,
+                                    click = click,
+                                    dist = (inst.Position - origin).Magnitude,
+                                })
+                            end
+                        end
+                    end
+                end
+            end
+        end
+
+        S.tiles          = newTiles
+        S.deposits       = newDeposits
+        S.vehicleUploads = newVehUploads
+        S.docks          = newDocks
+        S.shops          = newShops
+        S.specials       = newSpecials
 
         State.stats.dirtyCount = #newTiles
-        if #newTiles > 0 or #newDeposits > 0 then
+        if #newTiles > 0 or #newDeposits > 0 or #newVehUploads > 0 then
             State.context = "Moon"
         elseif #newShops > 0 then
             State.context = "Lobby"
@@ -512,6 +617,40 @@ local function createScanner(Compat, State)
             end
         end
         S.remotes = found
+
+        -- Wire exact Sweep The Moon remotes directly
+        local dr = ReplicatedStorage and ReplicatedStorage:FindFirstChild("DustRemotes")
+        local rm = ReplicatedStorage and ReplicatedStorage:FindFirstChild("Remotes")
+        S.stmRemotes.stroke        = dr and dr:FindFirstChild("Stroke") or nil
+        S.stmRemotes.strokes       = dr and dr:FindFirstChild("Strokes") or nil
+        S.stmRemotes.vehicleStroke = dr and dr:FindFirstChild("VehicleStroke") or nil
+        S.stmRemotes.snapshot      = dr and dr:FindFirstChild("Snapshot") or nil
+        S.stmRemotes.emptyOutSet   = rm and rm:FindFirstChild("EmptyOut_Set") or nil
+        S.stmRemotes.takeDust      = rm and rm:FindFirstChild("TakeDust_Take") or nil
+        S.stmRemotes.moonStatsRead = rm and rm:FindFirstChild("MoonStats_Read") or nil
+        S.stmRemotes.uiOpenScreen  = rm and rm:FindFirstChild("UI_OpenScreen") or nil
+        S.stmRemotes.uiScreenAct   = rm and rm:FindFirstChild("UI_ScreenAction") or nil
+        S.stmRemotes.passSelling   = rm and rm:FindFirstChild("PassPerks_SetSelling") or nil
+        S.stmRemotes.classStar     = rm and rm:FindFirstChild("Class_Star") or nil
+    end
+
+    function S.pollMoonStats()
+        local ms = S.stmRemotes.moonStatsRead
+        if not ms or not ms:IsA("RemoteFunction") then return end
+        local ok, res = pcall(function() return ms:InvokeServer() end)
+        if not ok or type(res) ~= "table" then return end
+        for k, v in pairs(res) do
+            if type(v) == "number" then
+                local lk = string.lower(tostring(k))
+                if containsAny(lk, { "pct", "percent", "clean", "progress" }) then
+                    State.stats.cleanPct = math.clamp(v <= 1 and v > 0 and (v * 100) or v, 0, 100)
+                elseif containsAny(lk, { "cash", "money", "coin" }) then
+                    State.stats.cash = v
+                elseif containsAny(lk, { "shard" }) then
+                    State.stats.shards = v
+                end
+            end
+        end
     end
 
     function S.refreshAll()

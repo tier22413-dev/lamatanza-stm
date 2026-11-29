@@ -391,6 +391,12 @@ M.Palette = {
 
 function M.defaultConfig()
     return {
+        -- Master Auto 100% Moon Loop (MISC)
+        auto_100_moon     = false,
+        auto_collect_shards = true,
+        sweep_speed_boost = true,            -- keep fast movement while holding toothbrush/brush
+        sweep_speed_val   = 56,              -- speed enforced during active tool sweep
+
         -- Fast Sweep Engine
         auto_sweep        = false,
         sweep_mode        = "Fast Teleport", -- "Fast Teleport" | "Smooth Tween" | "Radius Aura"
@@ -661,13 +667,27 @@ local function createScanner(Compat, State)
     local Players           = Compat.service("Players")
     local ReplicatedStorage = Compat.service("ReplicatedStorage")
 
-    S.tiles      = {} -- { { part = BasePart, pos = Vector3, quad = string, golden = bool, special = bool, dist = number } }
-    S.deposits   = {} -- { { part = BasePart, prompt = ProximityPrompt?, click = ClickDetector?, hasTouch = bool, name = string } }
-    S.docks      = {} -- { { obj = Instance, part = BasePart, prompt = ProximityPrompt?, click = ClickDetector?, name = string, kind = string } }
-    S.shops      = {} -- { { obj = Instance, part = BasePart, prompt = ProximityPrompt?, click = ClickDetector?, name = string } }
-    S.gameMenus  = {} -- { { name = string, gui = Instance, toggleTarget = Instance? } }
-    S.remotes    = {} -- { { inst = RemoteEvent|RemoteFunction, role = string, path = string } }
-    S.specials   = {} -- meteors, shards, crates, golden items
+    S.tiles          = {} -- dirty tiles from Workspace.DustClient (or fallback)
+    S.deposits       = {} -- foot deposit pads (IntakePad / IntakeZone)
+    S.vehicleUploads = {} -- vehicle unload bays (Bay1..4.UnloadZone / VehicleBay.Unload)
+    S.docks          = {} -- BasketHeaps / RobotsLocal / Drone docks
+    S.shops          = {} -- ToolShelf / Upgrade kiosks
+    S.gameMenus      = {} -- PlayerGui ScreenGuis
+    S.remotes        = {} -- ReplicatedStorage remotes
+    S.specials       = {} -- Workspace.ShardDrops + golden tiles
+    S.stmRemotes     = {  -- Direct references to verified Sweep The Moon remotes
+        stroke        = nil,
+        strokes       = nil,
+        vehicleStroke = nil,
+        snapshot      = nil,
+        emptyOutSet   = nil,
+        takeDust      = nil,
+        moonStatsRead = nil,
+        uiOpenScreen  = nil,
+        uiScreenAct   = nil,
+        passSelling   = nil,
+        classStar     = nil,
+    }
 
     local spyHooked = false
     local oldNamecall = nil
@@ -930,8 +950,12 @@ local function createScanner(Compat, State)
         local gpName = (part.Parent and part.Parent.Parent) and lowerName(part.Parent.Parent) or ""
         local fullLower = gpName .. " " .. parentName .. " " .. pname
 
-        -- Skip obvious structural/base/shop geometry
-        if containsAny(fullLower, { "baseplate", "spawn", "barrier", "invisiblewall", "deposit", "shop", "upgrade", "kiosk", "lobby", "class", "garage", "wheel", "seat" }) then
+        -- Skip obvious structural/base/shop/decoration geometry (including DustBackdrop!)
+        if containsAny(fullLower, {
+            "baseplate", "spawn", "barrier", "invisiblewall", "deposit", "shop", "upgrade", "kiosk",
+            "lobby", "class", "garage", "wheel", "seat", "backdrop", "dustbackdrop", "sign", "board",
+            "flap", "duct", "glow", "stilt", "beam", "chevron", "plinth", "conveyor", "belt", "ghost", "stub"
+        }) then
             return false, false
         end
 
@@ -1009,79 +1033,38 @@ local function createScanner(Compat, State)
         isScanningWorkspace = true
         local newTiles = {}
         local newDeposits = {}
+        local newVehUploads = {}
         local newDocks = {}
         local newShops = {}
         local newSpecials = {}
 
         local _, hrp = S.getRootPart()
         local origin = hrp and hrp.Position or Vector3.new(0, 0, 0)
+        local maxTiles = 600
 
-        local descList = Workspace:GetDescendants()
-        local maxTiles = 600 -- cap active index so sorting/picking stays < 0.5ms even on 4000-tile moons!
-        for idx, inst in ipairs(descList) do
-            if yieldSafe and (idx % 350 == 0) then
-                task.wait()
-                if not State.running then
-                    isScanningWorkspace = false
-                    return
+        -- 1) Dedicated Sweep The Moon folders first (fast & exact — ignores DustBackdrop/deco!)
+        local dustClient = Workspace:FindFirstChild("DustClient")
+        if dustClient then
+            local dList = dustClient:GetDescendants()
+            for idx, inst in ipairs(dList) do
+                if yieldSafe and (idx % 350 == 0) then
+                    task.wait()
+                    if not State.running then
+                        isScanningWorkspace = false
+                        return
+                    end
                 end
-            end
-            if inst:IsA("BasePart") and not isPlayerDescendant(inst) then
-                local ln = lowerName(inst)
-                local pn = inst.Parent and lowerName(inst.Parent) or ""
-                local combo = pn .. " " .. ln
-                local prompt = inst:FindFirstChildOfClass("ProximityPrompt") or (inst.Parent and inst.Parent:FindFirstChildOfClass("ProximityPrompt"))
-                local click = inst:FindFirstChildOfClass("ClickDetector") or (inst.Parent and inst.Parent:FindFirstChildOfClass("ClickDetector"))
-                local hasTouch = inst:FindFirstChildOfClass("TouchTransmitter") ~= nil
-
-                if containsAny(combo, { "deposit", "sell", "unload", "intake", "dropoff", "drop_off", "empty", "dump" })
-                    and not containsAny(combo, { "robot", "dock", "drone", "hive" }) then
-                    table.insert(newDeposits, {
-                        part = inst,
-                        prompt = prompt,
-                        click = click,
-                        hasTouch = hasTouch,
-                        name = inst.Parent and inst.Parent ~= Workspace and (inst.Parent.Name .. "." .. inst.Name) or inst.Name,
-                    })
-                elseif containsAny(combo, { "dock", "drone", "hive", "mite", "collector", "robotstation", "robot_station" })
-                    and (prompt or click or hasTouch or containsAny(ln, { "pad", "collect", "part", "hitbox", "trigger", "zone", "station", "dock" })) then
-                    table.insert(newDocks, {
-                        obj = inst.Parent or inst,
-                        part = inst,
-                        prompt = prompt,
-                        click = click,
-                        hasTouch = hasTouch,
-                        name = inst.Parent and inst.Parent ~= Workspace and inst.Parent.Name or inst.Name,
-                    })
-                elseif containsAny(combo, { "upgrade", "shop", "brush", "canister", "garage", "rover", "sweeper", "class", "roll" })
-                    and (prompt or click or hasTouch or containsAny(ln, { "pad", "ring", "trigger", "kiosk", "zone", "button" })) then
-                    table.insert(newShops, {
-                        obj = inst.Parent or inst,
-                        part = inst,
-                        prompt = prompt,
-                        click = click,
-                        hasTouch = hasTouch,
-                        name = inst.Parent and inst.Parent ~= Workspace and inst.Parent.Name or inst.Name,
-                    })
-                elseif containsAny(combo, { "shard", "meteor", "crate", "gem" }) and inst.Size.Magnitude < 45 then
-                    table.insert(newSpecials, {
-                        part = inst,
-                        pos = inst.Position,
-                        name = inst.Name,
-                        prompt = prompt,
-                        click = click,
-                        hasTouch = hasTouch,
-                    })
-                elseif #newTiles < maxTiles then
+                if #newTiles >= maxTiles then break end
+                if inst:IsA("BasePart") and inst.Transparency < 0.95 then
                     local isDirty, isGolden = classifyTilePart(inst)
-                    if isDirty then
+                    if isDirty or (inst.Size.X <= 80 and inst.Size.Z <= 80 and inst.Size.X >= 0.3) then
                         table.insert(newTiles, {
                             part = inst,
                             pos = inst.Position,
                             quad = computeQuadrantKey(inst),
                             golden = isGolden,
-                            prompt = prompt,
-                            click = click,
+                            prompt = inst:FindFirstChildOfClass("ProximityPrompt"),
+                            click = inst:FindFirstChildOfClass("ClickDetector"),
                             dist = (inst.Position - origin).Magnitude,
                         })
                     end
@@ -1089,14 +1072,142 @@ local function createScanner(Compat, State)
             end
         end
 
-        S.tiles    = newTiles
-        S.deposits = newDeposits
-        S.docks    = newDocks
-        S.shops    = newShops
-        S.specials = newSpecials
+        -- 2) ShardDrops (exact folder from Sweep The Moon)
+        local shardDrops = Workspace:FindFirstChild("ShardDrops")
+        if shardDrops then
+            for _, inst in ipairs(shardDrops:GetDescendants()) do
+                if inst:IsA("BasePart") and inst.Transparency < 0.98 then
+                    table.insert(newSpecials, {
+                        part = inst,
+                        pos = inst.Position,
+                        name = "Shard:" .. inst.Name,
+                        prompt = inst:FindFirstChildOfClass("ProximityPrompt"),
+                        click = inst:FindFirstChildOfClass("ClickDetector"),
+                        hasTouch = inst:FindFirstChildOfClass("TouchTransmitter") ~= nil,
+                        isShard = true,
+                    })
+                end
+            end
+        end
+
+        -- 3) BasketHeaps & RobotsLocal (real Sweep The Moon robot/basket containers)
+        for _, fName in ipairs({ "BasketHeaps", "RobotsLocal" }) do
+            local folder = Workspace:FindFirstChild(fName)
+            if folder then
+                for _, inst in ipairs(folder:GetDescendants()) do
+                    if inst:IsA("BasePart") then
+                        local prompt = inst:FindFirstChildOfClass("ProximityPrompt") or (inst.Parent and inst.Parent:FindFirstChildOfClass("ProximityPrompt"))
+                        local click = inst:FindFirstChildOfClass("ClickDetector") or (inst.Parent and inst.Parent:FindFirstChildOfClass("ClickDetector"))
+                        local hasTouch = inst:FindFirstChildOfClass("TouchTransmitter") ~= nil
+                        if prompt or click or hasTouch then
+                            table.insert(newDocks, {
+                                obj = inst.Parent or inst,
+                                part = inst,
+                                prompt = prompt,
+                                click = click,
+                                hasTouch = hasTouch,
+                                name = fName .. "." .. (inst.Parent and inst.Parent.Name or inst.Name),
+                            })
+                        end
+                    end
+                end
+            end
+        end
+
+        -- 4) Scan remaining key Workspace roots for IntakePad / UnloadZone / ToolShelf / fallback tiles
+        local skipRoots = {
+            Terrain = true, Camera = true, DustBackdrop = true, LineStilts = true,
+            PowerBeams = true, IntakeMarks = true, IntakeBoards = true, WorldPops = true,
+            ConveyorGhost = true, ConveyorStub = true, BrushVisuals = true, BuildToolVisuals = true,
+            BuildGroundGrid = true, BackCanisters = true, DustClient = true, ShardDrops = true,
+            BasketHeaps = true, RobotsLocal = true,
+        }
+        local scanned = 0
+        for _, top in ipairs(Workspace:GetChildren()) do
+            if not skipRoots[top.Name] and not isPlayerDescendant(top) then
+                local list = top:GetDescendants()
+                table.insert(list, top)
+                for _, inst in ipairs(list) do
+                    scanned = scanned + 1
+                    if yieldSafe and (scanned % 350 == 0) then
+                        task.wait()
+                        if not State.running then
+                            isScanningWorkspace = false
+                            return
+                        end
+                    end
+                    if inst:IsA("BasePart") and not isPlayerDescendant(inst) then
+                        local ln = lowerName(inst)
+                        local pn = inst.Parent and lowerName(inst.Parent) or ""
+                        local combo = pn .. " " .. ln
+                        local prompt = inst:FindFirstChildOfClass("ProximityPrompt") or (inst.Parent and inst.Parent:FindFirstChildOfClass("ProximityPrompt"))
+                        local click = inst:FindFirstChildOfClass("ClickDetector") or (inst.Parent and inst.Parent:FindFirstChildOfClass("ClickDetector"))
+                        local hasTouch = inst:FindFirstChildOfClass("TouchTransmitter") ~= nil
+
+                        -- Exact Sweep The Moon foot deposit pads (IntakePad / IntakeZone / DepositRing) — exclude signs/flaps/ducts!
+                        local isDeco = containsAny(combo, { "sign", "board", "flap", "duct", "flow", "glow", "grate", "static", "roof", "wall", "floor", "mouth" })
+                        if not isDeco and (ln == "intakepad" or ln == "intakezone" or containsAny(ln, { "depositring", "depositpad", "sellpad", "sellring" })) then
+                            table.insert(newDeposits, {
+                                part = inst,
+                                prompt = prompt,
+                                click = click,
+                                hasTouch = hasTouch,
+                                name = (inst.Parent and inst.Parent.Name or "") .. "." .. inst.Name,
+                            })
+                        elseif not isDeco and (ln == "unloadzone" or (containsAny(pn, { "vehiclebay", "bay" }) and containsAny(ln, { "unload" }))) then
+                            table.insert(newVehUploads, {
+                                part = inst,
+                                prompt = prompt,
+                                click = click,
+                                hasTouch = hasTouch,
+                                name = (inst.Parent and inst.Parent.Name or "") .. "." .. inst.Name,
+                            })
+                        elseif not isDeco and containsAny(combo, { "dock", "drone", "hive", "mite", "robotstation" }) and (prompt or click or hasTouch) then
+                            table.insert(newDocks, {
+                                obj = inst.Parent or inst,
+                                part = inst,
+                                prompt = prompt,
+                                click = click,
+                                hasTouch = hasTouch,
+                                name = inst.Parent and inst.Parent.Name or inst.Name,
+                            })
+                        elseif not isDeco and containsAny(combo, { "toolshelf", "upgrade", "shop", "garage", "class", "roll" }) and (prompt or click or hasTouch or containsAny(ln, { "pad", "kiosk", "shelf", "zone" })) then
+                            table.insert(newShops, {
+                                obj = inst.Parent or inst,
+                                part = inst,
+                                prompt = prompt,
+                                click = click,
+                                hasTouch = hasTouch,
+                                name = inst.Parent and inst.Parent.Name or inst.Name,
+                            })
+                        elseif not dustClient and #newTiles < maxTiles then
+                            local isDirty, isGolden = classifyTilePart(inst)
+                            if isDirty then
+                                table.insert(newTiles, {
+                                    part = inst,
+                                    pos = inst.Position,
+                                    quad = computeQuadrantKey(inst),
+                                    golden = isGolden,
+                                    prompt = prompt,
+                                    click = click,
+                                    dist = (inst.Position - origin).Magnitude,
+                                })
+                            end
+                        end
+                    end
+                end
+            end
+        end
+
+        S.tiles          = newTiles
+        S.deposits       = newDeposits
+        S.vehicleUploads = newVehUploads
+        S.docks          = newDocks
+        S.shops          = newShops
+        S.specials       = newSpecials
 
         State.stats.dirtyCount = #newTiles
-        if #newTiles > 0 or #newDeposits > 0 then
+        if #newTiles > 0 or #newDeposits > 0 or #newVehUploads > 0 then
             State.context = "Moon"
         elseif #newShops > 0 then
             State.context = "Lobby"
@@ -1164,6 +1275,40 @@ local function createScanner(Compat, State)
             end
         end
         S.remotes = found
+
+        -- Wire exact Sweep The Moon remotes directly
+        local dr = ReplicatedStorage and ReplicatedStorage:FindFirstChild("DustRemotes")
+        local rm = ReplicatedStorage and ReplicatedStorage:FindFirstChild("Remotes")
+        S.stmRemotes.stroke        = dr and dr:FindFirstChild("Stroke") or nil
+        S.stmRemotes.strokes       = dr and dr:FindFirstChild("Strokes") or nil
+        S.stmRemotes.vehicleStroke = dr and dr:FindFirstChild("VehicleStroke") or nil
+        S.stmRemotes.snapshot      = dr and dr:FindFirstChild("Snapshot") or nil
+        S.stmRemotes.emptyOutSet   = rm and rm:FindFirstChild("EmptyOut_Set") or nil
+        S.stmRemotes.takeDust      = rm and rm:FindFirstChild("TakeDust_Take") or nil
+        S.stmRemotes.moonStatsRead = rm and rm:FindFirstChild("MoonStats_Read") or nil
+        S.stmRemotes.uiOpenScreen  = rm and rm:FindFirstChild("UI_OpenScreen") or nil
+        S.stmRemotes.uiScreenAct   = rm and rm:FindFirstChild("UI_ScreenAction") or nil
+        S.stmRemotes.passSelling   = rm and rm:FindFirstChild("PassPerks_SetSelling") or nil
+        S.stmRemotes.classStar     = rm and rm:FindFirstChild("Class_Star") or nil
+    end
+
+    function S.pollMoonStats()
+        local ms = S.stmRemotes.moonStatsRead
+        if not ms or not ms:IsA("RemoteFunction") then return end
+        local ok, res = pcall(function() return ms:InvokeServer() end)
+        if not ok or type(res) ~= "table" then return end
+        for k, v in pairs(res) do
+            if type(v) == "number" then
+                local lk = string.lower(tostring(k))
+                if containsAny(lk, { "pct", "percent", "clean", "progress" }) then
+                    State.stats.cleanPct = math.clamp(v <= 1 and v > 0 and (v * 100) or v, 0, 100)
+                elseif containsAny(lk, { "cash", "money", "coin" }) then
+                    State.stats.cash = v
+                elseif containsAny(lk, { "shard" }) then
+                    State.stats.shards = v
+                end
+            end
+        end
     end
 
     function S.refreshAll()
@@ -1566,17 +1711,20 @@ local function createFarm(Compat, State, Scanner)
     end
 
     function F.forceDepositNow()
-        if #Scanner.deposits == 0 and not State.learned.depositRemote then
-            Scanner.scanWorkspace()
+        if #Scanner.deposits == 0 and #Scanner.vehicleUploads == 0 and not State.learned.depositRemote and not Scanner.stmRemotes.emptyOutSet then
+            Scanner.scanWorkspace(false)
         end
         local _, hrp = Scanner.getRootPart()
         if not hrp then return false end
         local savedCF = hrp.CFrame
+        local seated = Scanner.getCurrentVehicleSeat() ~= nil
 
-        -- Prefer nearest deposit pad
+        -- Pick exact foot IntakePad or Vehicle UnloadZone
+        local pool = (seated and #Scanner.vehicleUploads > 0) and Scanner.vehicleUploads
+            or (#Scanner.deposits > 0 and Scanner.deposits or Scanner.vehicleUploads)
         local best = nil
         local bestDist = math.huge
-        for _, d in ipairs(Scanner.deposits) do
+        for _, d in ipairs(pool) do
             if d.part and d.part.Parent then
                 local dist = (d.part.Position - hrp.Position).Magnitude
                 if dist < bestDist then
@@ -1586,12 +1734,12 @@ local function createFarm(Compat, State, Scanner)
             end
         end
 
-        Compat.setStatus(State, "Depositing canister...")
+        Compat.setStatus(State, seated and "[FSM] Vehicle Unload..." or "[FSM] Depositing @ IntakePad...")
         F.releaseHold()
         cancelTween()
 
         if best then
-            warpToCFrame(best.part.CFrame * CFrame.new(0, 3, 0))
+            warpToCFrame(best.part.CFrame * CFrame.new(0, seated and 4 or 3, 0))
             local touchPart = select(1, getTouchOriginPart()) or hrp
             Compat.fireTouch(touchPart, best.part)
             Compat.fireTouch(hrp, best.part)
@@ -1599,10 +1747,15 @@ local function createFarm(Compat, State, Scanner)
             if best.click then Compat.fireClick(best.click) end
         end
 
+        -- Trigger native Sweep The Moon EmptyOut_Set(true) or learned deposit remote
+        local emptyRem = Scanner.stmRemotes.emptyOutSet
+        if emptyRem and emptyRem:IsA("RemoteEvent") then
+            pcall(function() emptyRem:FireServer(true) end)
+        end
         local depRem = State.learned.depositRemote
         if not depRem then
             for _, r in ipairs(Scanner.remotes) do
-                if r.role == "deposit" then
+                if r.role == "deposit" and r.inst ~= emptyRem then
                     depRem = r.inst
                     break
                 end
@@ -1636,6 +1789,10 @@ local function createFarm(Compat, State, Scanner)
             task.wait(0.08)
         end
 
+        if emptyRem and emptyRem:IsA("RemoteEvent") then
+            pcall(function() emptyRem:FireServer(false) end)
+        end
+
         lastDepositAt = os.clock()
         State.stats.depositsCount = State.stats.depositsCount + 1
         if State.cfg.return_after_sell then
@@ -1643,6 +1800,29 @@ local function createFarm(Compat, State, Scanner)
         end
         Compat.setStatus(State, "Returned to sweep")
         return true
+    end
+
+    function F.collectShardsNow()
+        local _, hrp = Scanner.getRootPart()
+        if not hrp then return 0 end
+        local collected = 0
+        local savedCF = hrp.CFrame
+        for _, sp in ipairs(Scanner.specials) do
+            if sp.isShard and sp.part and sp.part.Parent and sp.part.Transparency < 0.98 then
+                if not Compat.fireTouch(hrp, sp.part) then
+                    warpToCFrame(sp.part.CFrame * CFrame.new(0, 2, 0))
+                    Compat.fireTouch(hrp, sp.part)
+                end
+                if sp.prompt then Compat.firePrompt(sp.prompt) end
+                if sp.click then Compat.fireClick(sp.click) end
+                collected = collected + 1
+            end
+        end
+        if collected > 0 then
+            warpToCFrame(savedCF)
+            Compat.setStatus(State, string.format("Collected %d shard(s)", collected))
+        end
+        return collected
     end
 
     function F.forceEmptyDocksNow()
@@ -1713,17 +1893,39 @@ local function createFarm(Compat, State, Scanner)
         end
     end
 
-    function F.stepOnce()
-        if not State.running then return end
+    local lastMoonPoll = 0
 
-        -- Periodic dock maintenance ONLY when explicitly enabled
+    function F.stepOnce(Shop)
+        if not State.running then return end
+        local master = State.cfg.auto_100_moon == true
         local now = os.clock()
-        if State.cfg.auto_empty_docks and (now - lastDockScan) >= math.max(1, State.cfg.dock_interval_s) then
+
+        -- In Auto 100% Moon mode, periodically read authoritative Clean % from MoonStats_Read
+        if master and (now - lastMoonPoll) >= 3.0 then
+            lastMoonPoll = now
+            Scanner.pollMoonStats()
+            if State.stats.cleanPct >= 99.95 then
+                F.releaseHold()
+                cancelTween()
+                State.cfg.auto_100_moon = false
+                State.cfg.auto_sweep = false
+                Compat.setStatus(State, "[FSM] MOON 100% CLEAN!")
+                return
+            end
+        end
+
+        -- Collect ShardDrops automatically when enabled
+        if (master or State.cfg.auto_sweep) and State.cfg.auto_collect_shards and #Scanner.specials > 0 then
+            F.collectShardsNow()
+        end
+
+        -- Periodic dock/basket maintenance when enabled
+        if (State.cfg.auto_empty_docks or master) and #Scanner.docks > 0 and (now - lastDockScan) >= math.max(2, State.cfg.dock_interval_s) then
             lastDockScan = now
             F.forceEmptyDocksNow()
         end
 
-        if not State.cfg.auto_sweep then
+        if not State.cfg.auto_sweep and not master then
             F.releaseHold()
             cancelTween()
             return
@@ -1732,9 +1934,17 @@ local function createFarm(Compat, State, Scanner)
         Scanner.refreshStats(false)
         F.updateTelemetry()
 
-        -- Check canister threshold before sweeping more (handles both exact cur/max & %-only HUD)
-        if State.cfg.auto_deposit and State.stats.canisterPct >= (State.cfg.deposit_pct or 95) and (os.clock() - lastDepositAt) >= 1.5 then
+        -- Check canister threshold -> Deposit -> Auto Upgrade -> Return to sweep!
+        local shouldDeposit = (State.cfg.auto_deposit or master)
+            and State.stats.canisterPct >= (State.cfg.deposit_pct or 95)
+            and (os.clock() - lastDepositAt) >= 1.5
+        if shouldDeposit then
             F.forceDepositNow()
+            if master and Shop then
+                Compat.setStatus(State, "[FSM] Auto Upgrading...")
+                pcall(Shop.buyUpgradesStep)
+                Compat.setStatus(State, "[FSM] Returning to sweep")
+            end
             return
         end
 
@@ -2172,22 +2382,44 @@ local function createPlayerEsp(Compat, State, Scanner)
         local char, hrp, hum = Scanner.getRootPart()
         if not char or not hrp or not hum then return end
 
-        -- Custom WalkSpeed / JumpPower (only when not busy flying)
-        if State.cfg.speed_enabled and not State.cfg.fly_enabled then
-            hum.WalkSpeed = State.cfg.walk_speed
-            pcall(function()
-                hum.UseJumpPower = true
-                hum.JumpPower = State.cfg.jump_power
-            end)
+        -- Enforce fast WalkSpeed while sweeping with Toothbrush/Brush/any Tool OR custom WalkSpeed
+        if not State.cfg.fly_enabled then
+            local holdingTool = Scanner.getEquippedTool() ~= nil
+            if State.cfg.speed_enabled then
+                hum.WalkSpeed = State.cfg.walk_speed
+                pcall(function()
+                    hum.UseJumpPower = true
+                    hum.JumpPower = State.cfg.jump_power
+                end)
+            elseif State.cfg.sweep_speed_boost and (holdingTool or State.cfg.auto_sweep or State.cfg.auto_100_moon) then
+                local want = State.cfg.sweep_speed_val or 56
+                if hum.WalkSpeed < want then
+                    hum.WalkSpeed = want
+                end
+            end
         end
 
-        -- Vehicle / Sweeper / Rover Boost
-        if State.cfg.vehicle_boost then
+        -- Vehicle / Sweeper / Rover Boost (MaxSpeed + Torque + TurnSpeed + forward assist)
+        if State.cfg.vehicle_boost or State.cfg.auto_100_moon then
             local seat = Scanner.getCurrentVehicleSeat()
             if seat and seat:IsA("VehicleSeat") then
-                seat.MaxSpeed = State.cfg.vehicle_speed
-                if seat.Torque and seat.Torque < 5000 then
-                    seat.Torque = 5000
+                local targetSpd = State.cfg.vehicle_speed or 140
+                seat.MaxSpeed = targetSpd
+                if seat.Torque and seat.Torque < 12000 then
+                    seat.Torque = 12000
+                end
+                if seat.TurnSpeed and seat.TurnSpeed < 2.5 then
+                    seat.TurnSpeed = 2.5
+                end
+                if UIS and UIS:IsKeyDown(Enum.KeyCode.W) then
+                    pcall(function()
+                        local lv = seat.CFrame.LookVector
+                        local curVel = seat.AssemblyLinearVelocity
+                        local flat = Vector3.new(lv.X, 0, lv.Z)
+                        if flat.Magnitude > 0.01 then
+                            seat.AssemblyLinearVelocity = Vector3.new(flat.Unit.X * targetSpd * 0.65, curVel.Y, flat.Unit.Z * targetSpd * 0.65)
+                        end
+                    end)
                 end
             end
         end
@@ -2972,7 +3204,19 @@ local function createUI(Compat, State, Actions)
     end
 
     local function buildTabPlayer(left, right)
-        local gMov = makeGroupbox(left, "Movement & Rover Boost", 1)
+        local gAuto = makeGroupbox(left, "Auto 100% Moon (Full Loop)", 1)
+        addToggle(gAuto, "AUTO 100% MOON (Farm->Sell->Upg)", "auto_100_moon", function(on)
+            ui.toast(on and "Auto 100% Moon STARTED" or "Auto 100% Moon stopped", false)
+        end)
+        addToggle(gAuto, "Auto Collect ShardDrops", "auto_collect_shards")
+        addButton(gAuto, "Collect ShardDrops Now", true, function() Actions.collectShardsNow() end)
+        addLiveLabel(gAuto, function()
+            return "FSM: " .. tostring(State.stats.actionStatus)
+        end, true)
+
+        local gMov = makeGroupbox(left, "Tool, Movement & Rover Speed", 2)
+        addToggle(gMov, "Fast Speed While Sweeping (Tool)", "sweep_speed_boost")
+        addSlider(gMov, "Sweep Tool Speed", "sweep_speed_val", 16, 180, 2, "")
         addToggle(gMov, "Custom WalkSpeed & Jump", "speed_enabled")
         addSlider(gMov, "WalkSpeed", "walk_speed", 16, 200, 2, "")
         addSlider(gMov, "JumpPower", "jump_power", 30, 180, 5, "")
@@ -3366,7 +3610,7 @@ local function createUI(Compat, State, Actions)
             { name = "FARM",     build = buildTabFarm },
             { name = "UPGRADES", build = buildTabUpgrades },
             { name = "VISUALS",  build = buildTabVisuals },
-            { name = "PLAYER",   build = buildTabPlayer },
+            { name = "MISC",     build = buildTabPlayer },
             { name = "SCANNER",  build = buildTabScanner },
             { name = "CONFIG",   build = buildTabConfig },
         }
@@ -3494,6 +3738,7 @@ local function bootstrap(Modules)
     local function unloadAll()
         if not State.running then return end
         State.running = false
+        State.cfg.auto_100_moon = false
         State.cfg.auto_sweep = false
         State.cfg.auto_upgrade = false
         State.cfg.auto_roll_class = false
@@ -3523,6 +3768,12 @@ local function bootstrap(Modules)
         unload = unloadAll,
         forceDepositNow = function()
             task.spawn(function() Farm.forceDepositNow() end)
+        end,
+        collectShardsNow = function()
+            task.spawn(function()
+                local n = Farm.collectShardsNow()
+                if ui then ui.toast("Collected " .. tostring(n) .. " shard(s)", false) end
+            end)
         end,
         forceEmptyDocksNow = function()
             task.spawn(function()
@@ -3624,7 +3875,7 @@ local function bootstrap(Modules)
                 local instFps = 1 / dt
                 State.stats.fps = State.stats.fps * 0.9 + instFps * 0.1
             end
-            if State.cfg.speed_enabled or State.cfg.vehicle_boost or State.cfg.fly_enabled or State.cfg.noclip then
+            if State.cfg.sweep_speed_boost or State.cfg.auto_100_moon or State.cfg.speed_enabled or State.cfg.vehicle_boost or State.cfg.fly_enabled or State.cfg.noclip then
                 pcall(PlayerEsp.stepMovement, dt)
             end
 
@@ -3638,15 +3889,16 @@ local function bootstrap(Modules)
         end))
     end
 
-    -- Fast Sweep Loop (sleeps cleanly at 0.35s when idle -> zero lag)
+    -- Fast Sweep & Auto 100% Moon Loop (sleeps cleanly at 0.35s when idle -> zero lag)
     task.spawn(function()
         while State.running do
-            if State.cfg.auto_sweep or State.cfg.auto_empty_docks then
-                local ok, err = pcall(Farm.stepOnce)
+            if State.cfg.auto_100_moon or State.cfg.auto_sweep or State.cfg.auto_empty_docks then
+                local ok, err = pcall(Farm.stepOnce, Shop)
                 if not ok then
                     Compat.setStatus(State, "Sweep err: " .. tostring(err):sub(1, 36))
                 end
-                local waitS = State.cfg.auto_sweep and math.max(0.03, (State.cfg.sweep_delay_ms or 45) / 1000) or 0.5
+                local activeFast = State.cfg.auto_100_moon or State.cfg.auto_sweep
+                local waitS = activeFast and math.max(0.03, (State.cfg.sweep_delay_ms or 45) / 1000) or 0.5
                 task.wait(waitS)
             else
                 Farm.releaseHold()

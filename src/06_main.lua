@@ -28,6 +28,7 @@ local function bootstrap(Modules)
     local function unloadAll()
         if not State.running then return end
         State.running = false
+        State.cfg.auto_100_moon = false
         State.cfg.auto_sweep = false
         State.cfg.auto_upgrade = false
         State.cfg.auto_roll_class = false
@@ -57,6 +58,12 @@ local function bootstrap(Modules)
         unload = unloadAll,
         forceDepositNow = function()
             task.spawn(function() Farm.forceDepositNow() end)
+        end,
+        collectShardsNow = function()
+            task.spawn(function()
+                local n = Farm.collectShardsNow()
+                if ui then ui.toast("Collected " .. tostring(n) .. " shard(s)", false) end
+            end)
         end,
         forceEmptyDocksNow = function()
             task.spawn(function()
@@ -158,7 +165,7 @@ local function bootstrap(Modules)
                 local instFps = 1 / dt
                 State.stats.fps = State.stats.fps * 0.9 + instFps * 0.1
             end
-            if State.cfg.speed_enabled or State.cfg.vehicle_boost or State.cfg.fly_enabled or State.cfg.noclip then
+            if State.cfg.sweep_speed_boost or State.cfg.auto_100_moon or State.cfg.speed_enabled or State.cfg.vehicle_boost or State.cfg.fly_enabled or State.cfg.noclip then
                 pcall(PlayerEsp.stepMovement, dt)
             end
 
@@ -172,15 +179,16 @@ local function bootstrap(Modules)
         end))
     end
 
-    -- Fast Sweep Loop (sleeps cleanly at 0.35s when idle -> zero lag)
+    -- Fast Sweep & Auto 100% Moon Loop (sleeps cleanly at 0.35s when idle -> zero lag)
     task.spawn(function()
         while State.running do
-            if State.cfg.auto_sweep or State.cfg.auto_empty_docks then
-                local ok, err = pcall(Farm.stepOnce)
+            if State.cfg.auto_100_moon or State.cfg.auto_sweep or State.cfg.auto_empty_docks then
+                local ok, err = pcall(Farm.stepOnce, Shop)
                 if not ok then
                     Compat.setStatus(State, "Sweep err: " .. tostring(err):sub(1, 36))
                 end
-                local waitS = State.cfg.auto_sweep and math.max(0.03, (State.cfg.sweep_delay_ms or 45) / 1000) or 0.5
+                local activeFast = State.cfg.auto_100_moon or State.cfg.auto_sweep
+                local waitS = activeFast and math.max(0.03, (State.cfg.sweep_delay_ms or 45) / 1000) or 0.5
                 task.wait(waitS)
             else
                 Farm.releaseHold()

@@ -90,22 +90,44 @@ local function createPlayerEsp(Compat, State, Scanner)
         local char, hrp, hum = Scanner.getRootPart()
         if not char or not hrp or not hum then return end
 
-        -- Custom WalkSpeed / JumpPower (only when not busy flying)
-        if State.cfg.speed_enabled and not State.cfg.fly_enabled then
-            hum.WalkSpeed = State.cfg.walk_speed
-            pcall(function()
-                hum.UseJumpPower = true
-                hum.JumpPower = State.cfg.jump_power
-            end)
+        -- Enforce fast WalkSpeed while sweeping with Toothbrush/Brush/any Tool OR custom WalkSpeed
+        if not State.cfg.fly_enabled then
+            local holdingTool = Scanner.getEquippedTool() ~= nil
+            if State.cfg.speed_enabled then
+                hum.WalkSpeed = State.cfg.walk_speed
+                pcall(function()
+                    hum.UseJumpPower = true
+                    hum.JumpPower = State.cfg.jump_power
+                end)
+            elseif State.cfg.sweep_speed_boost and (holdingTool or State.cfg.auto_sweep or State.cfg.auto_100_moon) then
+                local want = State.cfg.sweep_speed_val or 56
+                if hum.WalkSpeed < want then
+                    hum.WalkSpeed = want
+                end
+            end
         end
 
-        -- Vehicle / Sweeper / Rover Boost
-        if State.cfg.vehicle_boost then
+        -- Vehicle / Sweeper / Rover Boost (MaxSpeed + Torque + TurnSpeed + forward assist)
+        if State.cfg.vehicle_boost or State.cfg.auto_100_moon then
             local seat = Scanner.getCurrentVehicleSeat()
             if seat and seat:IsA("VehicleSeat") then
-                seat.MaxSpeed = State.cfg.vehicle_speed
-                if seat.Torque and seat.Torque < 5000 then
-                    seat.Torque = 5000
+                local targetSpd = State.cfg.vehicle_speed or 140
+                seat.MaxSpeed = targetSpd
+                if seat.Torque and seat.Torque < 12000 then
+                    seat.Torque = 12000
+                end
+                if seat.TurnSpeed and seat.TurnSpeed < 2.5 then
+                    seat.TurnSpeed = 2.5
+                end
+                if UIS and UIS:IsKeyDown(Enum.KeyCode.W) then
+                    pcall(function()
+                        local lv = seat.CFrame.LookVector
+                        local curVel = seat.AssemblyLinearVelocity
+                        local flat = Vector3.new(lv.X, 0, lv.Z)
+                        if flat.Magnitude > 0.01 then
+                            seat.AssemblyLinearVelocity = Vector3.new(flat.Unit.X * targetSpd * 0.65, curVel.Y, flat.Unit.Z * targetSpd * 0.65)
+                        end
+                    end)
                 end
             end
         end

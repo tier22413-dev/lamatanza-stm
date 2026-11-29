@@ -242,17 +242,20 @@ local function createFarm(Compat, State, Scanner)
     end
 
     function F.forceDepositNow()
-        if #Scanner.deposits == 0 and not State.learned.depositRemote then
-            Scanner.scanWorkspace()
+        if #Scanner.deposits == 0 and #Scanner.vehicleUploads == 0 and not State.learned.depositRemote and not Scanner.stmRemotes.emptyOutSet then
+            Scanner.scanWorkspace(false)
         end
         local _, hrp = Scanner.getRootPart()
         if not hrp then return false end
         local savedCF = hrp.CFrame
+        local seated = Scanner.getCurrentVehicleSeat() ~= nil
 
-        -- Prefer nearest deposit pad
+        -- Pick exact foot IntakePad or Vehicle UnloadZone
+        local pool = (seated and #Scanner.vehicleUploads > 0) and Scanner.vehicleUploads
+            or (#Scanner.deposits > 0 and Scanner.deposits or Scanner.vehicleUploads)
         local best = nil
         local bestDist = math.huge
-        for _, d in ipairs(Scanner.deposits) do
+        for _, d in ipairs(pool) do
             if d.part and d.part.Parent then
                 local dist = (d.part.Position - hrp.Position).Magnitude
                 if dist < bestDist then
@@ -262,12 +265,12 @@ local function createFarm(Compat, State, Scanner)
             end
         end
 
-        Compat.setStatus(State, "Depositing canister...")
+        Compat.setStatus(State, seated and "[FSM] Vehicle Unload..." or "[FSM] Depositing @ IntakePad...")
         F.releaseHold()
         cancelTween()
 
         if best then
-            warpToCFrame(best.part.CFrame * CFrame.new(0, 3, 0))
+            warpToCFrame(best.part.CFrame * CFrame.new(0, seated and 4 or 3, 0))
             local touchPart = select(1, getTouchOriginPart()) or hrp
             Compat.fireTouch(touchPart, best.part)
             Compat.fireTouch(hrp, best.part)
@@ -275,10 +278,15 @@ local function createFarm(Compat, State, Scanner)
             if best.click then Compat.fireClick(best.click) end
         end
 
+        -- Trigger native Sweep The Moon EmptyOut_Set(true) or learned deposit remote
+        local emptyRem = Scanner.stmRemotes.emptyOutSet
+        if emptyRem and emptyRem:IsA("RemoteEvent") then
+            pcall(function() emptyRem:FireServer(true) end)
+        end
         local depRem = State.learned.depositRemote
         if not depRem then
             for _, r in ipairs(Scanner.remotes) do
-                if r.role == "deposit" then
+                if r.role == "deposit" and r.inst ~= emptyRem then
                     depRem = r.inst
                     break
                 end
@@ -312,6 +320,10 @@ local function createFarm(Compat, State, Scanner)
             task.wait(0.08)
         end
 
+        if emptyRem and emptyRem:IsA("RemoteEvent") then
+            pcall(function() emptyRem:FireServer(false) end)
+        end
+
         lastDepositAt = os.clock()
         State.stats.depositsCount = State.stats.depositsCount + 1
         if State.cfg.return_after_sell then
@@ -319,6 +331,29 @@ local function createFarm(Compat, State, Scanner)
         end
         Compat.setStatus(State, "Returned to sweep")
         return true
+    end
+
+    function F.collectShardsNow()
+        local _, hrp = Scanner.getRootPart()
+        if not hrp then return 0 end
+        local collected = 0
+        local savedCF = hrp.CFrame
+        for _, sp in ipairs(Scanner.specials) do
+            if sp.isShard and sp.part and sp.part.Parent and sp.part.Transparency < 0.98 then
+                if not Compat.fireTouch(hrp, sp.part) then
+                    warpToCFrame(sp.part.CFrame * CFrame.new(0, 2, 0))
+                    Compat.fireTouch(hrp, sp.part)
+                end
+                if sp.prompt then Compat.firePrompt(sp.prompt) end
+                if sp.click then Compat.fireClick(sp.click) end
+                collected = collected + 1
+            end
+        end
+        if collected > 0 then
+            warpToCFrame(savedCF)
+            Compat.setStatus(State, string.format("Collected %d shard(s)", collected))
+        end
+        return collected
     end
 
     function F.forceEmptyDocksNow()
@@ -389,17 +424,39 @@ local function createFarm(Compat, State, Scanner)
         end
     end
 
-    function F.stepOnce()
-        if not State.running then return end
+    local lastMoonPoll = 0
 
-        -- Periodic dock maintenance ONLY when explicitly enabled
+    function F.stepOnce(Shop)
+        if not State.running then return end
+        local master = State.cfg.auto_100_moon == true
         local now = os.clock()
-        if State.cfg.auto_empty_docks and (now - lastDockScan) >= math.max(1, State.cfg.dock_interval_s) then
+
+        -- In Auto 100% Moon mode, periodically read authoritative Clean % from MoonStats_Read
+        if master and (now - lastMoonPoll) >= 3.0 then
+            lastMoonPoll = now
+            Scanner.pollMoonStats()
+            if State.stats.cleanPct >= 99.95 then
+                F.releaseHold()
+                cancelTween()
+                State.cfg.auto_100_moon = false
+                State.cfg.auto_sweep = false
+                Compat.setStatus(State, "[FSM] MOON 100% CLEAN!")
+                return
+            end
+        end
+
+        -- Collect ShardDrops automatically when enabled
+        if (master or State.cfg.auto_sweep) and State.cfg.auto_collect_shards and #Scanner.specials > 0 then
+            F.collectShardsNow()
+        end
+
+        -- Periodic dock/basket maintenance when enabled
+        if (State.cfg.auto_empty_docks or master) and #Scanner.docks > 0 and (now - lastDockScan) >= math.max(2, State.cfg.dock_interval_s) then
             lastDockScan = now
             F.forceEmptyDocksNow()
         end
 
-        if not State.cfg.auto_sweep then
+        if not State.cfg.auto_sweep and not master then
             F.releaseHold()
             cancelTween()
             return
@@ -408,9 +465,17 @@ local function createFarm(Compat, State, Scanner)
         Scanner.refreshStats(false)
         F.updateTelemetry()
 
-        -- Check canister threshold before sweeping more (handles both exact cur/max & %-only HUD)
-        if State.cfg.auto_deposit and State.stats.canisterPct >= (State.cfg.deposit_pct or 95) and (os.clock() - lastDepositAt) >= 1.5 then
+        -- Check canister threshold -> Deposit -> Auto Upgrade -> Return to sweep!
+        local shouldDeposit = (State.cfg.auto_deposit or master)
+            and State.stats.canisterPct >= (State.cfg.deposit_pct or 95)
+            and (os.clock() - lastDepositAt) >= 1.5
+        if shouldDeposit then
             F.forceDepositNow()
+            if master and Shop then
+                Compat.setStatus(State, "[FSM] Auto Upgrading...")
+                pcall(Shop.buyUpgradesStep)
+                Compat.setStatus(State, "[FSM] Returning to sweep")
+            end
             return
         end
 

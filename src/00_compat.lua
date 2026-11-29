@@ -381,6 +381,12 @@ M.Palette = {
 
 function M.defaultConfig()
     return {
+        -- Master Auto 100% Moon Loop (MISC)
+        auto_100_moon     = false,
+        auto_collect_shards = true,
+        sweep_speed_boost = true,            -- keep fast movement while holding toothbrush/brush
+        sweep_speed_val   = 56,              -- speed enforced during active tool sweep
+
         -- Fast Sweep Engine
         auto_sweep        = false,
         sweep_mode        = "Fast Teleport", -- "Fast Teleport" | "Smooth Tween" | "Radius Aura"
