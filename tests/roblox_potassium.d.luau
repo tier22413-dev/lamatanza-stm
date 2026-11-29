@@ -15,6 +15,7 @@ local ColorSequence: any = _g.ColorSequence
 local ColorSequenceKeypoint: any = _g.ColorSequenceKeypoint
 local TweenInfo: any = _g.TweenInfo
 local typeof: any = _g.typeof
+local warn: any = _g.warn
 
 local getgenv: any = _g.getgenv
 local gethui: any = _g.gethui

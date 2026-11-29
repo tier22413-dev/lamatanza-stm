@@ -23,8 +23,6 @@ local function bootstrap(Modules)
     State.cfg.menu_visible = true
     State.cfg.remote_spy   = false -- keep spy off until user arms it in SCANNER tab
 
-    Scanner.refreshAll()
-
     local ui = nil
 
     local function unloadAll()
@@ -125,10 +123,19 @@ local function bootstrap(Modules)
 
     ui = Modules["05_ui"](Compat, State, Actions)
     State.uiApi = ui
-    ui.build()
+    local okUi, uiErr = pcall(ui.build)
+    if not okUi then
+        warn("[LA MATANZA] UI build error:", uiErr)
+    end
 
-    PlayerEsp.setupAntiAfk()
-    PlayerEsp.setupESP()
+    pcall(Scanner.refreshAll)
+    if ui then
+        pcall(ui.refreshMenusList)
+        pcall(ui.updateDynamicLabels)
+    end
+
+    pcall(PlayerEsp.setupAntiAfk)
+    pcall(PlayerEsp.setupESP)
 
     -- Toggle key listener
     if UIS then

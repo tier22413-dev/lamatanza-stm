@@ -160,6 +160,9 @@ local function makeInstance(className, name, parent)
         end,
         __newindex = function(t, k, v)
             if k == "Parent" then
+                if type(v) == "table" and rawget(v, "__clonedTarget") then
+                    v = rawget(v, "__clonedTarget")
+                end
                 if v and rawget(v, "_denyParent") then
                     error("Lacking capability to set Parent")
                 end
@@ -527,10 +530,27 @@ function Mock.install(opts)
     }
 
     -- Profile-conditional executor APIs (potassium | midtier | minimal)
+    env.warn = print
     env.getgenv = function() return envStore end
     if profile == "potassium" then
-        env.gethui = function() return hui end
-        env.cloneref = function(o) return o end
+        local function makeCloneRef(o)
+            if type(o) ~= "table" then return o end
+            local target = rawget(o, "__clonedTarget") or o
+            return setmetatable({ __clonedTarget = target }, {
+                __index = function(_, key)
+                    local val = target[key]
+                    if type(val) == "function" then
+                        return function(_, ...) return val(target, ...) end
+                    end
+                    return val
+                end,
+                __newindex = function(_, key, val)
+                    target[key] = val
+                end,
+            })
+        end
+        env.gethui = function() return makeCloneRef(hui) end
+        env.cloneref = makeCloneRef
         env.identifyexecutor = function() return "Potassium", "v1.0.0-sim" end
         env.writefile = function(p, c) vfs[p] = c end
         env.readfile = function(p) return vfs[p] end

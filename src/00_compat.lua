@@ -86,8 +86,10 @@ function M.mountGui(gui)
         local ok = pcall(function()
             gui.Parent = container
         end)
-        if ok and gui.Parent == container then
-            return container
+        -- NOTE: Never compare `gui.Parent == container` because `gethui()` / `cloneref()`
+        -- returns a distinct proxy reference where `==` evaluates to false even on success!
+        if ok and gui.Parent ~= nil then
+            return gui.Parent
         end
     end
     return nil

@@ -22,7 +22,12 @@ local function createUI(Compat, State, Actions)
         local obj = Instance.new(className)
         if props then
             for k, v in pairs(props) do
-                obj[k] = v
+                local okProp, errProp = pcall(function()
+                    obj[k] = v
+                end)
+                if not okProp then
+                    warn("[LA MATANZA] prop skip", className, k, errProp)
+                end
             end
         end
         if parent then
@@ -636,15 +641,19 @@ local function createUI(Compat, State, Actions)
 
         local gui = newInst("ScreenGui", {
             Name = "LaMatanzaSTM",
+            Enabled = true,
             ResetOnSpawn = false,
             ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
             IgnoreGuiInset = true,
             DisplayOrder = 999999,
         })
-        if not Compat.mountGui(gui) then
+        local mounted = Compat.mountGui(gui)
+        if not mounted then
+            warn("[LA MATANZA] Failed to mount ScreenGui in any container")
             pcall(function() gui:Destroy() end)
             return nil
         end
+        print("[LA MATANZA] UI mounted in:", tostring(mounted.Name))
         ui.gui = gui
 
         -- Top Watermark

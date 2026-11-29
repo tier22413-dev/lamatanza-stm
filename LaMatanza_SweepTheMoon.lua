@@ -96,8 +96,10 @@ function M.mountGui(gui)
         local ok = pcall(function()
             gui.Parent = container
         end)
-        if ok and gui.Parent == container then
-            return container
+        -- NOTE: Never compare `gui.Parent == container` because `gethui()` / `cloneref()`
+        -- returns a distinct proxy reference where `==` evaluates to false even on success!
+        if ok and gui.Parent ~= nil then
+            return gui.Parent
         end
     end
     return nil
@@ -2433,7 +2435,12 @@ local function createUI(Compat, State, Actions)
         local obj = Instance.new(className)
         if props then
             for k, v in pairs(props) do
-                obj[k] = v
+                local okProp, errProp = pcall(function()
+                    obj[k] = v
+                end)
+                if not okProp then
+                    warn("[LA MATANZA] prop skip", className, k, errProp)
+                end
             end
         end
         if parent then
@@ -3047,15 +3054,19 @@ local function createUI(Compat, State, Actions)
 
         local gui = newInst("ScreenGui", {
             Name = "LaMatanzaSTM",
+            Enabled = true,
             ResetOnSpawn = false,
             ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
             IgnoreGuiInset = true,
             DisplayOrder = 999999,
         })
-        if not Compat.mountGui(gui) then
+        local mounted = Compat.mountGui(gui)
+        if not mounted then
+            warn("[LA MATANZA] Failed to mount ScreenGui in any container")
             pcall(function() gui:Destroy() end)
             return nil
         end
+        print("[LA MATANZA] UI mounted in:", tostring(mounted.Name))
         ui.gui = gui
 
         -- Top Watermark
@@ -3429,8 +3440,6 @@ local function bootstrap(Modules)
     State.cfg.menu_visible = true
     State.cfg.remote_spy   = false -- keep spy off until user arms it in SCANNER tab
 
-    Scanner.refreshAll()
-
     local ui = nil
 
     local function unloadAll()
@@ -3531,10 +3540,19 @@ local function bootstrap(Modules)
 
     ui = Modules["05_ui"](Compat, State, Actions)
     State.uiApi = ui
-    ui.build()
+    local okUi, uiErr = pcall(ui.build)
+    if not okUi then
+        warn("[LA MATANZA] UI build error:", uiErr)
+    end
 
-    PlayerEsp.setupAntiAfk()
-    PlayerEsp.setupESP()
+    pcall(Scanner.refreshAll)
+    if ui then
+        pcall(ui.refreshMenusList)
+        pcall(ui.updateDynamicLabels)
+    end
+
+    pcall(PlayerEsp.setupAntiAfk)
+    pcall(PlayerEsp.setupESP)
 
     -- Toggle key listener
     if UIS then
