@@ -102,40 +102,58 @@ if type(decompile) == "function" then
             local lfull = string.lower(full)
             -- Skip Roblox core/chat/camera scripts
             if not string.find(lfull, "playermodule") and not string.find(lfull, "chat") and not string.find(lfull, "rbx") then
-                local okD, src = pcall(decompile, s)
-                if okD and type(src) == "string" and #src > 0 then
-                    local hitKw = nil
-                    for _, kw in ipairs(keywords) do
-                        if string.find(src, kw, 1, true) then
-                            hitKw = kw
-                            break
+                -- Fast bytecode pre-filter (<0.1ms) so we ONLY decompile scripts that actually touch our remotes!
+                local hitKw = nil
+                if type(getscriptbytecode) == "function" then
+                    local okBc, bc = pcall(getscriptbytecode, s)
+                    if okBc and type(bc) == "string" then
+                        for _, kw in ipairs(keywords) do
+                            if string.find(bc, kw, 1, true) then
+                                hitKw = kw
+                                break
+                            end
                         end
                     end
-                    if hitKw then
-                        matched = matched + 1
-                        add("\n=== SCRIPT [" .. hitKw .. "]: " .. full .. " ===")
-                        -- Print focused lines around every FireServer / InvokeServer / keyword match
-                        local lines = string.split(src, "\n")
-                        local printed = 0
-                        for idx, line in ipairs(lines) do
-                            if printed >= 75 then break end
-                            local keep = string.find(line, "FireServer", 1, true)
-                                or string.find(line, "InvokeServer", 1, true)
-                                or string.find(line, "DustRemotes", 1, true)
-                                or string.find(line, "EmptyOut", 1, true)
-                                or string.find(line, "TakeDust", 1, true)
-                                or string.find(line, "UI_Screen", 1, true)
-                                or string.find(line, "Shard", 1, true)
-                                or string.find(line, "Stroke", 1, true)
-                                or string.find(line, "Canister", 1, true)
-                            if keep then
-                                local sIdx = math.max(1, idx - 2)
-                                local eIdx = math.min(#lines, idx + 3)
-                                for k = sIdx, eIdx do
-                                    add(string.format("L%d: %s", k, lines[k]))
-                                    printed = printed + 1
+                else
+                    hitKw = "scan"
+                end
+                if hitKw then
+                    local okD, src = pcall(decompile, s)
+                    if okD and type(src) == "string" and #src > 0 then
+                        if hitKw == "scan" then
+                            hitKw = nil
+                            for _, kw in ipairs(keywords) do
+                                if string.find(src, kw, 1, true) then
+                                    hitKw = kw
+                                    break
                                 end
-                                add("---")
+                            end
+                        end
+                        if hitKw then
+                            matched = matched + 1
+                            add("\n=== SCRIPT [" .. hitKw .. "]: " .. full .. " ===")
+                            local lines = string.split(src, "\n")
+                            local printed = 0
+                            for idx, line in ipairs(lines) do
+                                if printed >= 75 then break end
+                                local keep = string.find(line, "FireServer", 1, true)
+                                    or string.find(line, "InvokeServer", 1, true)
+                                    or string.find(line, "DustRemotes", 1, true)
+                                    or string.find(line, "EmptyOut", 1, true)
+                                    or string.find(line, "TakeDust", 1, true)
+                                    or string.find(line, "UI_Screen", 1, true)
+                                    or string.find(line, "Shard", 1, true)
+                                    or string.find(line, "Stroke", 1, true)
+                                    or string.find(line, "Canister", 1, true)
+                                if keep then
+                                    local sIdx = math.max(1, idx - 2)
+                                    local eIdx = math.min(#lines, idx + 3)
+                                    for k = sIdx, eIdx do
+                                        add(string.format("L%d: %s", k, lines[k]))
+                                        printed = printed + 1
+                                    end
+                                    add("---")
+                                end
                             end
                         end
                     end
