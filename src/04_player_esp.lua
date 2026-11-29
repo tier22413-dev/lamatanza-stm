@@ -1,0 +1,380 @@
+--!nonstrict
+-- 04_player_esp.lua - Movement, Rover Boost, Anti-AFK, Teleports & DrawingImmediate ESP
+-- Brand: LA MATANZA // dev h4h4hh4h4hh4
+
+local function createPlayerEsp(Compat, State, Scanner)
+    local Workspace    = Compat.service("Workspace")
+    local Players      = Compat.service("Players")
+    local UIS          = Compat.service("UserInputService")
+    local VirtualUser  = nil
+    pcall(function() VirtualUser = Compat.service("VirtualUser") end)
+
+    local PE = {}
+    local noclipModified = {}
+    local paintConn = nil
+    local fallbackDrawings = {}
+    local billboardPool = {}
+    local espGui = nil
+
+    local function clearFallbackDrawings()
+        for _, d in ipairs(fallbackDrawings) do
+            pcall(function()
+                if d.circle then d.circle:Remove() end
+                if d.text then d.text:Remove() end
+                if d.Remove then d:Remove()
+                elseif d.Destroy then d:Destroy() end
+            end)
+        end
+        table.clear(fallbackDrawings)
+    end
+
+    local function clearBillboardEsp()
+        for _, b in ipairs(billboardPool) do
+            pcall(function() b:Destroy() end)
+        end
+        table.clear(billboardPool)
+        if espGui then
+            pcall(function() espGui:Destroy() end)
+            espGui = nil
+        end
+    end
+
+    function PE.teleportTo(kind)
+        local _, hrp = Scanner.getRootPart()
+        if not hrp then
+            Compat.setStatus(State, "No character root")
+            return false
+        end
+        Scanner.scanWorkspace()
+        local targetPart = nil
+        local bestDist = math.huge
+        local list = (kind == "deposit" and Scanner.deposits)
+            or (kind == "shop" and Scanner.shops)
+            or (kind == "dock" and Scanner.docks)
+            or Scanner.tiles
+
+        for _, item in ipairs(list) do
+            local p = item.part
+            if p and p.Parent then
+                local d = (p.Position - hrp.Position).Magnitude
+                if d < bestDist then
+                    bestDist = d
+                    targetPart = p
+                end
+            end
+        end
+        if not targetPart then
+            Compat.setStatus(State, "No " .. tostring(kind) .. " found")
+            return false
+        end
+        hrp.CFrame = targetPart.CFrame * CFrame.new(0, 4, 0)
+        pcall(function() hrp.AssemblyLinearVelocity = Vector3.zero end)
+        Compat.setStatus(State, "TP -> " .. targetPart.Name)
+        return true
+    end
+
+    function PE.toggleGameMenu(menuEntry)
+        if not menuEntry then return false end
+        if menuEntry.frame and menuEntry.frame:IsA("GuiObject") then
+            menuEntry.frame.Visible = not menuEntry.frame.Visible
+            return true
+        end
+        if menuEntry.gui and menuEntry.gui:IsA("ScreenGui") then
+            menuEntry.gui.Enabled = not menuEntry.gui.Enabled
+            return true
+        end
+        return false
+    end
+
+    function PE.stepMovement(dt)
+        local char, hrp, hum = Scanner.getRootPart()
+        if not char or not hrp or not hum then return end
+
+        -- Custom WalkSpeed / JumpPower (only when not busy flying)
+        if State.cfg.speed_enabled and not State.cfg.fly_enabled then
+            hum.WalkSpeed = State.cfg.walk_speed
+            pcall(function()
+                hum.UseJumpPower = true
+                hum.JumpPower = State.cfg.jump_power
+            end)
+        end
+
+        -- Vehicle / Sweeper / Rover Boost
+        if State.cfg.vehicle_boost then
+            local seat = Scanner.getCurrentVehicleSeat()
+            if seat and seat:IsA("VehicleSeat") then
+                seat.MaxSpeed = State.cfg.vehicle_speed
+                if seat.Torque and seat.Torque < 5000 then
+                    seat.Torque = 5000
+                end
+            end
+        end
+
+        -- Fly (WASD + Space/Ctrl)
+        if State.cfg.fly_enabled and UIS then
+            local cam = Workspace and Workspace.CurrentCamera
+            if cam then
+                local moveVec = Vector3.zero
+                if UIS:IsKeyDown(Enum.KeyCode.W) then moveVec = moveVec + cam.CFrame.LookVector end
+                if UIS:IsKeyDown(Enum.KeyCode.S) then moveVec = moveVec - cam.CFrame.LookVector end
+                if UIS:IsKeyDown(Enum.KeyCode.D) then moveVec = moveVec + cam.CFrame.RightVector end
+                if UIS:IsKeyDown(Enum.KeyCode.A) then moveVec = moveVec - cam.CFrame.RightVector end
+                if UIS:IsKeyDown(Enum.KeyCode.Space) then moveVec = moveVec + Vector3.new(0, 1, 0) end
+                if UIS:IsKeyDown(Enum.KeyCode.LeftControl) then moveVec = moveVec - Vector3.new(0, 1, 0) end
+
+                if moveVec.Magnitude > 0 then
+                    hrp.CFrame = hrp.CFrame + (moveVec.Unit * State.cfg.fly_speed * math.clamp(dt, 0.001, 0.1))
+                end
+                pcall(function() hrp.AssemblyLinearVelocity = Vector3.zero end)
+            end
+        end
+
+        -- Noclip
+        if State.cfg.noclip then
+            for _, p in ipairs(char:GetDescendants()) do
+                if p:IsA("BasePart") and p.CanCollide then
+                    noclipModified[p] = true
+                    p.CanCollide = false
+                end
+            end
+        elseif next(noclipModified) ~= nil then
+            PE.restoreNoclip()
+        end
+    end
+
+    function PE.restoreNoclip()
+        for part, _ in pairs(noclipModified) do
+            if part and part.Parent then
+                pcall(function() part.CanCollide = true end)
+            end
+        end
+        table.clear(noclipModified)
+    end
+
+    function PE.setupAntiAfk()
+        local lp = Players and Players.LocalPlayer
+        if not lp or not lp.Idled then return end
+        Compat.trackConn(State, lp.Idled:Connect(function()
+            if State.running and State.cfg.anti_afk and VirtualUser then
+                pcall(function()
+                    VirtualUser:CaptureController()
+                    VirtualUser:ClickButton2(Vector2.new(0, 0))
+                end)
+            end
+        end))
+    end
+
+    local function drawMarkerImmediate(cam, worldPos, labelText, color, drawLineFromCenter)
+        local screenPos, onScreen = cam:WorldToViewportPoint(worldPos)
+        if not onScreen or screenPos.Z <= 0 then return end
+        local vp = cam.ViewportSize
+        local pt = Vector2.new(screenPos.X, screenPos.Y)
+        DrawingImmediate.Circle(pt, 6, color, 0.95, 18, 1.8)
+        if drawLineFromCenter and vp then
+            DrawingImmediate.Line(Vector2.new(vp.X * 0.5, vp.Y * 0.85), pt, color, 0.65, 1.2)
+        end
+        if DrawingImmediate.OutlinedText then
+            DrawingImmediate.OutlinedText(Vector2.new(pt.X, pt.Y - 16), 12, color, 1.0, labelText, true, Color3.new(0, 0, 0), 1.0)
+        end
+    end
+
+    local function collectEspTargets(limit)
+        local targets = {}
+        local P = Compat.Palette
+        if State.cfg.esp_target_tile then
+            for i = 1, math.min(#Scanner.tiles, math.floor(limit * 0.5)) do
+                local t = Scanner.tiles[i]
+                if t and t.part and t.part.Parent then
+                    table.insert(targets, {
+                        part = t.part,
+                        pos = t.pos,
+                        label = i == 1 and ("TARGET [" .. t.quad .. "]") or "Dust",
+                        color = t.golden and P.Gold or P.Accent,
+                        tracer = (i == 1),
+                    })
+                end
+            end
+        end
+        if State.cfg.esp_deposit then
+            for _, d in ipairs(Scanner.deposits) do
+                if #targets >= limit then break end
+                if d.part and d.part.Parent then
+                    table.insert(targets, { part = d.part, pos = d.part.Position, label = "DEPOSIT", color = P.Cyan, tracer = false })
+                end
+            end
+        end
+        if State.cfg.esp_docks then
+            for _, k in ipairs(Scanner.docks) do
+                if #targets >= limit then break end
+                if k.part and k.part.Parent then
+                    table.insert(targets, { part = k.part, pos = k.part.Position, label = "DOCK: " .. k.name, color = P.AccentSoft, tracer = false })
+                end
+            end
+        end
+        if State.cfg.esp_special then
+            for _, sp in ipairs(Scanner.specials) do
+                if #targets >= limit then break end
+                if sp.part and sp.part.Parent then
+                    table.insert(targets, { part = sp.part, pos = sp.pos, label = sp.name, color = P.Gold, tracer = false })
+                end
+            end
+        end
+        return targets
+    end
+
+    function PE.renderEspFallback()
+        local cam = Workspace and Workspace.CurrentCamera
+        if not cam then return end
+        local limit = State.cfg.esp_max_items or 40
+
+        if (type(Drawing) == "table" or type(Drawing) == "userdata") and type(Drawing.new) == "function" then
+            if not State.cfg.esp_enabled then
+                for _, item in ipairs(fallbackDrawings) do
+                    item.circle.Visible = false
+                    item.text.Visible = false
+                end
+                return
+            end
+            local targets = collectEspTargets(limit)
+            for idx, tgt in ipairs(targets) do
+                local slot = fallbackDrawings[idx]
+                if not slot then
+                    local okNew, c, tx = pcall(function()
+                        local circ = Drawing.new("Circle")
+                        circ.Radius = 6
+                        circ.Thickness = 1.6
+                        circ.Filled = false
+                        local lbl = Drawing.new("Text")
+                        lbl.Size = 13
+                        lbl.Center = true
+                        lbl.Outline = true
+                        return circ, lbl
+                    end)
+                    if okNew and c and tx then
+                        slot = { circle = c, text = tx }
+                        fallbackDrawings[idx] = slot
+                    end
+                end
+                if slot then
+                    local screenPos, onScreen = cam:WorldToViewportPoint(tgt.pos)
+                    if onScreen and screenPos.Z > 0 then
+                        slot.circle.Position = Vector2.new(screenPos.X, screenPos.Y)
+                        slot.circle.Color = tgt.color
+                        slot.circle.Visible = true
+                        slot.text.Position = Vector2.new(screenPos.X, screenPos.Y - 16)
+                        slot.text.Color = tgt.color
+                        slot.text.Text = tgt.label
+                        slot.text.Visible = true
+                    else
+                        slot.circle.Visible = false
+                        slot.text.Visible = false
+                    end
+                end
+            end
+            for idx = #targets + 1, #fallbackDrawings do
+                local slot = fallbackDrawings[idx]
+                if slot then
+                    slot.circle.Visible = false
+                    slot.text.Visible = false
+                end
+            end
+            return
+        end
+
+        -- Tier 3: Pure Roblox BillboardGui fallback (works even with zero Drawing API)
+        if not espGui then
+            local okG, g = pcall(function()
+                local sg = Instance.new("ScreenGui")
+                sg.Name = "LaMatanzaESP"
+                sg.ResetOnSpawn = false
+                Compat.mountGui(sg)
+                return sg
+            end)
+            if okG then espGui = g end
+        end
+        if not espGui or not espGui.Parent then return end
+
+        local targets = State.cfg.esp_enabled and collectEspTargets(math.min(limit, 20)) or {}
+        for idx, tgt in ipairs(targets) do
+            local bb = billboardPool[idx]
+            if not bb then
+                local okB, created = pcall(function()
+                    local guiObj = Instance.new("BillboardGui")
+                    guiObj.AlwaysOnTop = true
+                    guiObj.Size = UDim2.fromOffset(120, 22)
+                    local lbl = Instance.new("TextLabel")
+                    lbl.Name = "Lbl"
+                    lbl.Size = UDim2.new(1, 0, 1, 0)
+                    lbl.BackgroundTransparency = 1
+                    lbl.Font = Enum.Font.Code
+                    lbl.TextSize = 12
+                    lbl.Parent = guiObj
+                    guiObj.Parent = espGui
+                    return guiObj
+                end)
+                if okB and created then
+                    bb = created
+                    billboardPool[idx] = bb
+                end
+            end
+            if bb then
+                bb.Adornee = tgt.part
+                bb.Enabled = true
+                local lbl = bb:FindFirstChild("Lbl")
+                if lbl then
+                    lbl.Text = "● " .. tgt.label
+                    lbl.TextColor3 = tgt.color
+                end
+            end
+        end
+        for idx = #targets + 1, #billboardPool do
+            local bb = billboardPool[idx]
+            if bb then
+                bb.Enabled = false
+                bb.Adornee = nil
+            end
+        end
+    end
+
+    function PE.setupESP()
+        if (type(DrawingImmediate) == "table" or type(DrawingImmediate) == "userdata") and type(DrawingImmediate.GetPaint) == "function" then
+            local ok, sig = pcall(DrawingImmediate.GetPaint, 2)
+            if ok and sig then
+                paintConn = sig:Connect(function()
+                    if not State.running or not State.cfg.esp_enabled then return end
+                    local cam = Workspace and Workspace.CurrentCamera
+                    if not cam then return end
+                    local targets = collectEspTargets(State.cfg.esp_max_items or 40)
+                    for _, tgt in ipairs(targets) do
+                        drawMarkerImmediate(cam, tgt.pos, tgt.label, tgt.color, tgt.tracer)
+                    end
+                end)
+                Compat.trackConn(State, paintConn)
+                return
+            end
+        end
+        local rs = Compat.service("RunService")
+        if rs and rs.Heartbeat then
+            paintConn = rs.Heartbeat:Connect(function()
+                if State.running then
+                    pcall(PE.renderEspFallback)
+                end
+            end)
+            Compat.trackConn(State, paintConn)
+        end
+    end
+
+    function PE.cleanup()
+        PE.restoreNoclip()
+        clearFallbackDrawings()
+        clearBillboardEsp()
+        if paintConn then
+            pcall(function() paintConn:Disconnect() end)
+            paintConn = nil
+        end
+    end
+
+    return PE
+end
+
+return createPlayerEsp

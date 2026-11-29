@@ -1,0 +1,645 @@
+--!nonstrict
+-- 01_scanner.lua - Runtime discovery, telemetry, tile indexer & safe remote spy
+-- Brand: LA MATANZA // dev h4h4hh4h4hh4
+
+local function createScanner(Compat, State)
+    local S = {}
+
+    local Workspace         = Compat.service("Workspace")
+    local Players           = Compat.service("Players")
+    local ReplicatedStorage = Compat.service("ReplicatedStorage")
+
+    S.tiles      = {} -- { { part = BasePart, pos = Vector3, quad = string, golden = bool, special = bool, dist = number } }
+    S.deposits   = {} -- { { part = BasePart, prompt = ProximityPrompt?, click = ClickDetector?, hasTouch = bool, name = string } }
+    S.docks      = {} -- { { obj = Instance, part = BasePart, prompt = ProximityPrompt?, click = ClickDetector?, name = string, kind = string } }
+    S.shops      = {} -- { { obj = Instance, part = BasePart, prompt = ProximityPrompt?, click = ClickDetector?, name = string } }
+    S.gameMenus  = {} -- { { name = string, gui = Instance, toggleTarget = Instance? } }
+    S.remotes    = {} -- { { inst = RemoteEvent|RemoteFunction, role = string, path = string } }
+    S.specials   = {} -- meteors, shards, crates, golden items
+
+    local spyHooked = false
+    local oldNamecall = nil
+
+    local function lowerName(inst)
+        if not inst or not inst.Name then
+            return ""
+        end
+        return string.lower(tostring(inst.Name))
+    end
+
+    local function containsAny(haystack, needles)
+        for _, n in ipairs(needles) do
+            if string.find(haystack, n, 1, true) then
+                return true
+            end
+        end
+        return false
+    end
+
+    local function parseCompactNumber(raw)
+        if type(raw) == "number" then
+            return raw
+        end
+        if type(raw) ~= "string" then
+            return nil
+        end
+        local clean = raw:gsub(",", ""):gsub("%$", ""):gsub("%s+", "")
+        local numStr, suffix = clean:match("^([%-]?%d+%.?%d*)([KkMmBbTt]?)$")
+        if not numStr then
+            return nil
+        end
+        local val = tonumber(numStr)
+        if not val then
+            return nil
+        end
+        local s = string.upper(suffix or "")
+        if s == "K" then val = val * 1e3
+        elseif s == "M" then val = val * 1e6
+        elseif s == "B" then val = val * 1e9
+        elseif s == "T" then val = val * 1e12 end
+        return val
+    end
+
+    local function isPlayerDescendant(inst)
+        local lp = Players and Players.LocalPlayer
+        if lp and lp.Character and inst:IsDescendantOf(lp.Character) then
+            return true
+        end
+        for _, plr in ipairs(Players:GetPlayers()) do
+            if plr.Character and inst:IsDescendantOf(plr.Character) then
+                return true
+            end
+        end
+        return false
+    end
+
+    function S.getRootPart()
+        local lp = Players and Players.LocalPlayer
+        local char = lp and lp.Character
+        if not char then return nil, nil, nil end
+        local hrp = char:FindFirstChild("HumanoidRootPart") or char:FindFirstChild("Torso") or char:FindFirstChildWhichIsA("BasePart")
+        local hum = char:FindFirstChildOfClass("Humanoid")
+        return char, hrp, hum
+    end
+
+    function S.getCurrentVehicleSeat()
+        local _, _, hum = S.getRootPart()
+        if hum and hum.SeatPart and (hum.SeatPart:IsA("VehicleSeat") or hum.SeatPart:IsA("Seat")) then
+            return hum.SeatPart
+        end
+        return nil
+    end
+
+    function S.getEquippedTool()
+        local char = select(1, S.getRootPart())
+        if not char then return nil end
+        return char:FindFirstChildOfClass("Tool")
+    end
+
+    function S.findBestBrushTool()
+        local lp = Players and Players.LocalPlayer
+        if not lp then return nil end
+        local equipped = S.getEquippedTool()
+        local bp = Compat.getBackpack(lp)
+        local best = equipped
+        local bestScore = equipped and 1 or 0
+
+        local brushKeys = { "rover", "sweeper", "industrial", "t%-bar", "tbar", "scrub", "vacuum", "broom", "brush", "mop", "clean", "tooth" }
+        local function scoreTool(t)
+            if not t or not t:IsA("Tool") then return -1 end
+            local lname = lowerName(t)
+            if containsAny(lname, { "phone", "camera", "map", "radio" }) then
+                return 0
+            end
+            for idx, key in ipairs(brushKeys) do
+                if string.find(lname, key) then
+                    return 100 - idx
+                end
+            end
+            return 10
+        end
+
+        if equipped then
+            bestScore = scoreTool(equipped)
+        end
+        if bp then
+            for _, item in ipairs(bp:GetChildren()) do
+                if item:IsA("Tool") then
+                    local sc = scoreTool(item)
+                    if sc > bestScore then
+                        bestScore = sc
+                        best = item
+                    end
+                end
+            end
+        end
+        return best
+    end
+
+    -- Reads ValueObjects + Attributes on a container recursively up to shallow depth
+    local function collectNumericSignals(root, depth, outList)
+        if not root or depth > 3 then return end
+        local okAttrs, attrs = pcall(function() return root:GetAttributes() end)
+        if okAttrs and type(attrs) == "table" then
+            for k, v in pairs(attrs) do
+                if type(v) == "number" or type(v) == "boolean" then
+                    table.insert(outList, { name = string.lower(tostring(k)), val = v })
+                end
+            end
+        end
+        for _, child in ipairs(root:GetChildren()) do
+            if child:IsA("IntValue") or child:IsA("NumberValue") or child:IsA("BoolValue") then
+                table.insert(outList, { name = lowerName(child), val = child.Value })
+            elseif child:IsA("Folder") or child:IsA("Configuration") then
+                collectNumericSignals(child, depth + 1, outList)
+            end
+        end
+    end
+
+    function S.refreshStats()
+        local lp = Players and Players.LocalPlayer
+        if not lp then return end
+        local st = State.stats
+        local signals = {}
+
+        collectNumericSignals(lp, 0, signals)
+        local char = lp.Character
+        if char then collectNumericSignals(char, 0, signals) end
+        local tool = S.getEquippedTool()
+        if tool then collectNumericSignals(tool, 0, signals) end
+        if Workspace then
+            local okAttrs, wattrs = pcall(function() return Workspace:GetAttributes() end)
+            if okAttrs and type(wattrs) == "table" then
+                for k, v in pairs(wattrs) do
+                    if type(v) == "number" then
+                        table.insert(signals, { name = string.lower(tostring(k)), val = v })
+                    end
+                end
+            end
+        end
+
+        local foundCanCur, foundCanMax = nil, nil
+        local foundCash, foundShards = false, false
+        for _, sig in ipairs(signals) do
+            local n, v = sig.name, sig.val
+            if type(v) == "number" then
+                if containsAny(n, { "cash", "money", "coin", "bucks" }) then
+                    st.cash = v
+                    foundCash = true
+                elseif containsAny(n, { "shard", "gem" }) then
+                    st.shards = v
+                    foundShards = true
+                elseif containsAny(n, { "maxcanister", "canistermax", "maxcapacity", "maxtank", "capacity", "maxdust" }) then
+                    foundCanMax = v
+                elseif containsAny(n, { "canister", "tank", "dust", "fill", "stored", "cargo" }) and not containsAny(n, { "upgrade", "level", "tier" }) then
+                    foundCanCur = v
+                elseif containsAny(n, { "moonclean", "cleanpercent", "cleanpct", "progress" }) then
+                    st.cleanPct = math.clamp(v <= 1 and v > 0 and (v * 100) or v, 0, 100)
+                end
+            end
+        end
+
+        -- Fallback & supplement: inspect PlayerGui labels ("120 / 200", "Cash: $1.2K", "Clean: 34.5%")
+        local pg = Compat.getPlayerGui(lp)
+        if pg then
+            for _, desc in ipairs(pg:GetDescendants()) do
+                if desc:IsA("TextLabel") and desc.Visible and #desc.Text > 0 and #desc.Text < 64 then
+                    local txt = desc.Text
+                    local ltxt = string.lower(txt)
+                    local lname = lowerName(desc)
+                    local pname = desc.Parent and lowerName(desc.Parent) or ""
+                    local isPriceLabel = containsAny(lname .. " " .. pname .. " " .. ltxt, { "price", "cost", "buy", "upgrade", "shop", "worth" })
+                    local curStr, maxStr = txt:match("([%d%.,]+[KkMmBbTt]?)%s*/%s*([%d%.,]+[KkMmBbTt]?)")
+                    if curStr and maxStr and foundCanCur == nil and containsAny(lname .. " " .. pname .. " " .. ltxt, { "canister", "tank", "dust", "cap", "bag", "full" }) then
+                        local c = parseCompactNumber(curStr)
+                        local m = parseCompactNumber(maxStr)
+                        if c and m and m > 0 then
+                            foundCanCur = c
+                            foundCanMax = m
+                        end
+                    end
+                    local pctStr = txt:match("(%d+%.?%d*)%s*%%")
+                    if pctStr then
+                        local pv = tonumber(pctStr)
+                        if pv then
+                            if containsAny(lname .. " " .. ltxt, { "moon", "clean", "sweep", "total" }) then
+                                st.cleanPct = math.clamp(pv, 0, 100)
+                            elseif containsAny(lname .. " " .. ltxt, { "canister", "tank", "full" }) and foundCanCur == nil then
+                                st.canisterPct = math.clamp(pv, 0, 100)
+                            end
+                        end
+                    end
+                    if not foundCash and not isPriceLabel and containsAny(lname .. " " .. ltxt, { "cash", "coin", "$" }) and not containsAny(ltxt, { "/" }) then
+                        local moneyStr = txt:match("%$?%s*([%d%.,]+[KkMmBbTt]?)")
+                        local mv = moneyStr and parseCompactNumber(moneyStr) or nil
+                        if mv and mv >= 0 then
+                            st.cash = mv
+                        end
+                    elseif not foundShards and not isPriceLabel and containsAny(lname .. " " .. ltxt, { "shard" }) and not containsAny(ltxt, { "/" }) then
+                        local shStr = txt:match("([%d%.,]+[KkMmBbTt]?)")
+                        local sv = shStr and parseCompactNumber(shStr) or nil
+                        if sv and sv >= 0 then
+                            st.shards = sv
+                        end
+                    end
+                end
+            end
+        end
+
+        if foundCanCur ~= nil then
+            st.canisterCur = foundCanCur
+            if foundCanMax and foundCanMax > 0 then
+                st.canisterMax = foundCanMax
+                st.canisterPct = math.clamp((foundCanCur / foundCanMax) * 100, 0, 100)
+            elseif st.canisterMax > 0 then
+                st.canisterPct = math.clamp((foundCanCur / st.canisterMax) * 100, 0, 100)
+            end
+        end
+    end
+
+    local function classifyTilePart(part)
+        if not part or not part:IsA("BasePart") then return false, false end
+        if isPlayerDescendant(part) then return false, false end
+        local pname = lowerName(part)
+        local parentName = part.Parent and lowerName(part.Parent) or ""
+        local gpName = (part.Parent and part.Parent.Parent) and lowerName(part.Parent.Parent) or ""
+        local fullLower = gpName .. " " .. parentName .. " " .. pname
+
+        -- Skip obvious structural/base/shop geometry
+        if containsAny(fullLower, { "baseplate", "spawn", "barrier", "invisiblewall", "deposit", "shop", "upgrade", "kiosk", "lobby", "class", "garage", "wheel", "seat" }) then
+            return false, false
+        end
+
+        -- Check attributes first (highest confidence)
+        local dirtyAttr, dustVal, cleanedVal, goldenVal = nil, nil, nil, false
+        local okAttrs, attrs = pcall(function() return part:GetAttributes() end)
+        if okAttrs and type(attrs) == "table" then
+            for k, v in pairs(attrs) do
+                local lk = string.lower(tostring(k))
+                if lk == "dirty" or lk == "isdirty" or lk == "hasdust" then
+                    dirtyAttr = (v == true or (type(v) == "number" and v > 0))
+                elseif lk == "cleaned" or lk == "clean" or lk == "iscleaned" then
+                    cleanedVal = (v == true)
+                elseif lk == "dust" or lk == "remaining" or lk == "dustleft" or lk == "amount" then
+                    if type(v) == "number" then dustVal = v end
+                elseif lk == "golden" or lk == "isgolden" or lk == "bonus" then
+                    if v == true then goldenVal = true end
+                end
+            end
+        end
+
+        -- Check child ValueObjects on tile or its Model parent
+        local valueHolder = (part.Parent and part.Parent:IsA("Model")) and part.Parent or part
+        for _, holder in ipairs({ part, valueHolder }) do
+            for _, c in ipairs(holder:GetChildren()) do
+                local cn = lowerName(c)
+                if c:IsA("BoolValue") then
+                    if cn == "dirty" or cn == "isdirty" or cn == "hasdust" then
+                        dirtyAttr = c.Value
+                    elseif cn == "cleaned" or cn == "iscleaned" then
+                        cleanedVal = c.Value
+                    elseif cn == "golden" or cn == "isgolden" then
+                        goldenVal = c.Value
+                    end
+                elseif (c:IsA("NumberValue") or c:IsA("IntValue")) and containsAny(cn, { "dust", "remaining", "amount", "dirt" }) then
+                    dustVal = c.Value
+                end
+            end
+        end
+
+        if cleanedVal == true or dirtyAttr == false or (dustVal ~= nil and dustVal <= 0) then
+            return false, false
+        end
+
+        local looksLikeTile = containsAny(fullLower, { "tile", "dust", "debris", "dirt", "meteor", "crater", "moonchunk", "quadrant", "sector", "sweep" })
+        local hasTouch = part:FindFirstChildOfClass("TouchTransmitter") ~= nil
+        local reasonableSize = part.Size.X <= 80 and part.Size.Z <= 80 and part.Size.X >= 0.4 and part.Size.Z >= 0.4
+
+        if (dirtyAttr == true) or (dustVal ~= nil and dustVal > 0) then
+            return true, goldenVal
+        end
+        if looksLikeTile and reasonableSize and (part.Transparency < 0.95 or hasTouch) then
+            return true, goldenVal
+        end
+        return false, false
+    end
+
+    local function computeQuadrantKey(part)
+        local p = part.Parent
+        if p and p ~= Workspace then
+            local ln = lowerName(p)
+            if containsAny(ln, { "quad", "sector", "zone", "chunk", "area", "crater", "grid" }) then
+                return p.Name
+            end
+            if p.Parent and p.Parent ~= Workspace and containsAny(lowerName(p.Parent), { "quad", "sector", "zone", "chunk", "area", "crater" }) then
+                return p.Parent.Name
+            end
+        end
+        local pos = part.Position
+        return string.format("Q(%d,%d)", math.floor(pos.X / 48), math.floor(pos.Z / 48))
+    end
+
+    function S.scanWorkspace()
+        if not Workspace then return end
+        local newTiles = {}
+        local newDeposits = {}
+        local newDocks = {}
+        local newShops = {}
+        local newSpecials = {}
+
+        local _, hrp = S.getRootPart()
+        local origin = hrp and hrp.Position or Vector3.new(0, 0, 0)
+
+        for _, inst in ipairs(Workspace:GetDescendants()) do
+            if inst:IsA("BasePart") and not isPlayerDescendant(inst) then
+                local ln = lowerName(inst)
+                local pn = inst.Parent and lowerName(inst.Parent) or ""
+                local combo = pn .. " " .. ln
+                local prompt = inst:FindFirstChildOfClass("ProximityPrompt") or (inst.Parent and inst.Parent:FindFirstChildOfClass("ProximityPrompt"))
+                local click = inst:FindFirstChildOfClass("ClickDetector") or (inst.Parent and inst.Parent:FindFirstChildOfClass("ClickDetector"))
+                local hasTouch = inst:FindFirstChildOfClass("TouchTransmitter") ~= nil
+
+                if containsAny(combo, { "deposit", "sell", "unload", "intake", "dropoff", "drop_off", "empty", "dump" })
+                    and not containsAny(combo, { "robot", "dock", "drone", "hive" }) then
+                    table.insert(newDeposits, {
+                        part = inst,
+                        prompt = prompt,
+                        click = click,
+                        hasTouch = hasTouch,
+                        name = inst.Parent and inst.Parent ~= Workspace and (inst.Parent.Name .. "." .. inst.Name) or inst.Name,
+                    })
+                elseif containsAny(combo, { "dock", "drone", "hive", "mite", "collector", "robotstation", "robot_station" })
+                    and (prompt or click or hasTouch or containsAny(ln, { "pad", "collect", "part", "hitbox", "trigger", "zone", "station", "dock" })) then
+                    table.insert(newDocks, {
+                        obj = inst.Parent or inst,
+                        part = inst,
+                        prompt = prompt,
+                        click = click,
+                        hasTouch = hasTouch,
+                        name = inst.Parent and inst.Parent ~= Workspace and inst.Parent.Name or inst.Name,
+                    })
+                elseif containsAny(combo, { "upgrade", "shop", "brush", "canister", "garage", "rover", "sweeper", "class", "roll" })
+                    and (prompt or click or hasTouch or containsAny(ln, { "pad", "ring", "trigger", "kiosk", "zone", "button" })) then
+                    table.insert(newShops, {
+                        obj = inst.Parent or inst,
+                        part = inst,
+                        prompt = prompt,
+                        click = click,
+                        hasTouch = hasTouch,
+                        name = inst.Parent and inst.Parent ~= Workspace and inst.Parent.Name or inst.Name,
+                    })
+                elseif containsAny(combo, { "shard", "meteor", "crate", "gem" }) and inst.Size.Magnitude < 45 then
+                    table.insert(newSpecials, {
+                        part = inst,
+                        pos = inst.Position,
+                        name = inst.Name,
+                        prompt = prompt,
+                        click = click,
+                        hasTouch = hasTouch,
+                    })
+                else
+                    local isDirty, isGolden = classifyTilePart(inst)
+                    if isDirty then
+                        table.insert(newTiles, {
+                            part = inst,
+                            pos = inst.Position,
+                            quad = computeQuadrantKey(inst),
+                            golden = isGolden,
+                            prompt = prompt,
+                            click = click,
+                            dist = (inst.Position - origin).Magnitude,
+                        })
+                    end
+                end
+            end
+        end
+
+        S.tiles    = newTiles
+        S.deposits = newDeposits
+        S.docks    = newDocks
+        S.shops    = newShops
+        S.specials = newSpecials
+
+        State.stats.dirtyCount = #newTiles
+        if #newTiles > 0 or #newDeposits > 0 then
+            State.context = "Moon"
+        elseif #newShops > 0 then
+            State.context = "Lobby"
+        end
+    end
+
+    function S.scanGameMenus()
+        local lp = Players and Players.LocalPlayer
+        if not lp then return end
+        local pg = Compat.getPlayerGui(lp)
+        if not pg then return end
+        local list = {}
+        for _, gui in ipairs(pg:GetChildren()) do
+            if gui:IsA("ScreenGui") and gui.Name ~= "LaMatanzaSTM" then
+                local candidate = gui:FindFirstChild("Main") or gui:FindFirstChild("Container") or gui:FindFirstChild("Frame") or gui:FindFirstChildWhichIsA("Frame")
+                if candidate or containsAny(lowerName(gui), { "shop", "upgrade", "tool", "brush", "garage", "vehicle", "class", "lobby", "automation", "robot", "inventory", "code", "menu" }) then
+                    table.insert(list, {
+                        name = gui.Name,
+                        gui = gui,
+                        frame = candidate,
+                    })
+                end
+            end
+        end
+        S.gameMenus = list
+    end
+
+    function S.classifyRemote(inst)
+        local ln = string.lower(inst.Name .. " " .. (inst.Parent and inst.Parent.Name or ""))
+        if containsAny(ln, { "sweep", "clean", "brush", "dust", "vacuum", "tile", "scrub" }) then
+            return "sweep"
+        elseif containsAny(ln, { "sell", "deposit", "unload", "dump", "empty", "cashin" }) then
+            return "deposit"
+        elseif containsAny(ln, { "upgrade", "buy", "purchase", "shop", "unlock", "tier", "tool", "brush", "canister", "speed" }) then
+            return "upgrade"
+        elseif containsAny(ln, { "dock", "drone", "hive", "robot", "machine", "place", "collect" }) then
+            return "dock"
+        elseif containsAny(ln, { "class", "roll", "spin", "shard", "lobby", "moon", "start", "ready" }) then
+            return "lobby"
+        end
+        return "other"
+    end
+
+    function S.scanRemotes()
+        local found = {}
+        local roots = { ReplicatedStorage, Workspace }
+        local lp = Players and Players.LocalPlayer
+        if lp then table.insert(roots, lp) end
+        for _, root in ipairs(roots) do
+            if root then
+                for _, desc in ipairs(root:GetDescendants()) do
+                    if desc:IsA("RemoteEvent") or desc:IsA("RemoteFunction") or desc:IsA("UnreliableRemoteEvent") then
+                        local fullPath = desc.Name
+                        pcall(function() fullPath = desc:GetFullName() end)
+                        table.insert(found, {
+                            inst = desc,
+                            className = desc.ClassName,
+                            name = desc.Name,
+                            path = fullPath,
+                            role = S.classifyRemote(desc),
+                        })
+                    end
+                end
+            end
+        end
+        S.remotes = found
+    end
+
+    function S.refreshAll()
+        S.refreshStats()
+        S.scanWorkspace()
+        S.scanGameMenus()
+        S.scanRemotes()
+    end
+
+    local function serializeArgs(args)
+        local out = {}
+        for i = 1, #args do
+            local v = args[i]
+            local tv = typeof and typeof(v) or type(v)
+            if tv == "Instance" then
+                table.insert(out, tostring(v.ClassName) .. ":" .. tostring(v.Name))
+            elseif type(v) == "table" then
+                table.insert(out, "{table}")
+            else
+                table.insert(out, tostring(v))
+            end
+        end
+        return table.concat(out, ", ")
+    end
+
+    function S.recordSpyEntry(inst, method, args)
+        local lname = lowerName(inst)
+        if containsAny(lname, { "chat", "saymessage", "defaultchat", "core", "voice", "analytics", "telemetry" }) then
+            return
+        end
+        local copyArgs = {}
+        for i = 1, #args do
+            copyArgs[i] = args[i]
+        end
+        local entry = {
+            time = os.clock(),
+            inst = inst,
+            name = inst.Name,
+            method = method,
+            args = copyArgs,
+            argsText = serializeArgs(args),
+        }
+        table.insert(State.spyLog, 1, entry)
+        if #State.spyLog > 40 then
+            table.remove(State.spyLog)
+        end
+
+        if State.cfg.auto_learn_remote then
+            local role = S.classifyRemote(inst)
+            if role == "sweep" and not State.learned.sweepRemote then
+                State.learned.sweepRemote = inst
+                State.learned.sweepArgs = copyArgs
+            elseif role == "deposit" and not State.learned.depositRemote then
+                State.learned.depositRemote = inst
+                State.learned.depositArgs = copyArgs
+            elseif role == "upgrade" and not State.learned.upgradeRemote then
+                State.learned.upgradeRemote = inst
+                State.learned.upgradeArgs = copyArgs
+            elseif role == "dock" and not State.learned.dockRemote then
+                State.learned.dockRemote = inst
+            elseif role == "lobby" and not State.learned.rollRemote then
+                State.learned.rollRemote = inst
+            end
+        end
+    end
+
+    function S.learnEntryAs(role, entry)
+        if not entry or not entry.inst then return false end
+        if role == "sweep" then
+            State.learned.sweepRemote = entry.inst
+            State.learned.sweepArgs = entry.args
+        elseif role == "deposit" then
+            State.learned.depositRemote = entry.inst
+            State.learned.depositArgs = entry.args
+        elseif role == "upgrade" then
+            State.learned.upgradeRemote = entry.inst
+            State.learned.upgradeArgs = entry.args
+        elseif role == "dock" then
+            State.learned.dockRemote = entry.inst
+        elseif role == "lobby" then
+            State.learned.rollRemote = entry.inst
+        end
+        return true
+    end
+
+    function S.setRemoteSpy(enabled)
+        State.cfg.remote_spy = enabled
+        if enabled and not spyHooked then
+            if type(hookmetamethod) ~= "function" then
+                Compat.setStatus(State, "Remote Spy unavailable (no hookmetamethod)")
+                return false
+            end
+            local ok = pcall(function()
+                oldNamecall = hookmetamethod(game, "__namecall", function(self, ...)
+                    local method = type(getnamecallmethod) == "function" and getnamecallmethod() or ""
+                    local fromOurScript = type(checkcaller) == "function" and checkcaller() or false
+                    if State.running and State.cfg.remote_spy and not fromOurScript
+                        and (method == "FireServer" or method == "InvokeServer")
+                        and typeof(self) == "Instance"
+                        and (self:IsA("RemoteEvent") or self:IsA("RemoteFunction") or self:IsA("UnreliableRemoteEvent")) then
+                        local packed = { ... }
+                        pcall(S.recordSpyEntry, self, method, packed)
+                    end
+                    return oldNamecall(self, ...)
+                end)
+                spyHooked = true
+            end)
+            if ok and spyHooked then
+                Compat.setStatus(State, "Remote Spy armed (capture live calls)")
+                return true
+            end
+        elseif not enabled then
+            Compat.setStatus(State, "Remote Spy paused")
+        end
+        return spyHooked
+    end
+
+    function S.generateDumpReport()
+        S.refreshAll()
+        local lines = {
+            "=== LA MATANZA // SWEEP THE MOON DUMP ===",
+            string.format("PlaceId: %d | Context: %s | Executor: %s", State.placeId, State.context, Compat.identifyExecutor()),
+            string.format("DirtyTiles: %d | Deposits: %d | Docks: %d | Shops: %d | Remotes: %d | Menus: %d",
+                #S.tiles, #S.deposits, #S.docks, #S.shops, #S.remotes, #S.gameMenus),
+            string.format("Stats -> Cash: %.0f | Shards: %.0f | Canister: %.0f/%.0f (%.1f%%) | Clean: %.1f%%",
+                State.stats.cash, State.stats.shards, State.stats.canisterCur, State.stats.canisterMax, State.stats.canisterPct, State.stats.cleanPct),
+            "",
+            "-- REMOTES --",
+        }
+        for i = 1, math.min(#S.remotes, 80) do
+            local r = S.remotes[i]
+            table.insert(lines, string.format("[%s] (%s) %s", r.role, r.className, r.path))
+        end
+        table.insert(lines, "")
+        table.insert(lines, "-- DEPOSITS & DOCKS --")
+        for _, d in ipairs(S.deposits) do
+            table.insert(lines, "[DEPOSIT] " .. d.name .. (d.prompt and " +Prompt" or "") .. (d.hasTouch and " +Touch" or ""))
+        end
+        for _, k in ipairs(S.docks) do
+            table.insert(lines, "[DOCK] " .. k.name .. (k.prompt and " +Prompt" or "") .. (k.hasTouch and " +Touch" or ""))
+        end
+        table.insert(lines, "")
+        table.insert(lines, "-- WORKSPACE TOP CHILDREN --")
+        if Workspace then
+            for _, c in ipairs(Workspace:GetChildren()) do
+                table.insert(lines, "  " .. c.Name .. " <" .. c.ClassName .. ">")
+            end
+        end
+        return table.concat(lines, "\n")
+    end
+
+    return S
+end
+
+return createScanner

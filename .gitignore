@@ -1,0 +1,8 @@
+tests/_tmp_entry.luau
+*.tmp
+lamatanza_stm_probe.txt
+coverage.out
+callgrind.out
+profile.out
+trace.json
+stats.json

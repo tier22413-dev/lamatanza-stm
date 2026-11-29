@@ -1,0 +1,41 @@
+--!nonstrict
+-- Analyzer prelude declaring Roblox + Potassium environment globals for luau-analyze
+local _g: any = _G
+local game: any = _g.game
+local Enum: any = _g.Enum
+local task: any = _g.task
+local Instance: any = _g.Instance
+local Vector2: any = _g.Vector2
+local Vector3: any = _g.Vector3
+local CFrame: any = _g.CFrame
+local Color3: any = _g.Color3
+local UDim: any = _g.UDim
+local UDim2: any = _g.UDim2
+local ColorSequence: any = _g.ColorSequence
+local ColorSequenceKeypoint: any = _g.ColorSequenceKeypoint
+local TweenInfo: any = _g.TweenInfo
+local typeof: any = _g.typeof
+
+local getgenv: any = _g.getgenv
+local gethui: any = _g.gethui
+local cloneref: any = _g.cloneref
+local identifyexecutor: any = _g.identifyexecutor
+local getexecutorname: any = _g.getexecutorname
+local firetouchinterest: any = _g.firetouchinterest
+local fireproximityprompt: any = _g.fireproximityprompt
+local fireclickdetector: any = _g.fireclickdetector
+local firesignal: any = _g.firesignal
+local getconnections: any = _g.getconnections
+local setclipboard: any = _g.setclipboard
+local writefile: any = _g.writefile
+local readfile: any = _g.readfile
+local isfile: any = _g.isfile
+local isfolder: any = _g.isfolder
+local makefolder: any = _g.makefolder
+local getcustomasset: any = _g.getcustomasset
+local getsynasset: any = _g.getsynasset
+local hookmetamethod: any = _g.hookmetamethod
+local getnamecallmethod: any = _g.getnamecallmethod
+local checkcaller: any = _g.checkcaller
+local DrawingImmediate: any = _g.DrawingImmediate
+local Drawing: any = _g.Drawing
