@@ -103,22 +103,25 @@ api.State.cfg.esp_enabled = true
 api.PlayerEsp.stepMovement(0.016)
 check("WalkSpeed applied", world.hum.WalkSpeed == 64)
 
--- Test universal manual Vehicle Boost on a plain Seat (without ejecting driver!)
+-- Test native Sweep The Moon Vehicle Model attribute boost (Speed/Accel/TurnRate) without ejecting driver!
 local mockCar = world.env.Instance.new("Model")
-mockCar.Name = "RoverCar"
-local mockSeat = world.env.Instance.new("Seat")
+mockCar.Name = "Bay2Vehicle"
+mockCar:SetAttribute("Speed", 22)
+mockCar:SetAttribute("Accel", 0.6)
+mockCar:SetAttribute("TurnRate", 1.05)
+mockCar:SetAttribute("Reverse", 0.4)
+local mockSeat = world.env.Instance.new("VehicleSeat")
 mockSeat.Name = "DriverSeat"
 mockSeat.Parent = mockCar
 mockSeat.CFrame = world.env.CFrame.new(0, 3, 0)
-mockSeat.AssemblyLinearVelocity = world.env.Vector3.zero
 world.hum.SeatPart = mockSeat
-world.UIS.IsKeyDown = function(_, key) return key == Enum.KeyCode.W end
 api.State.cfg.vehicle_boost = true
 api.State.cfg.vehicle_speed = 150
 api.PlayerEsp.stepMovement(0.05)
-check("Manual Vehicle Boost accelerates plain Seat smoothly without ejecting", mockSeat.AssemblyLinearVelocity.Magnitude > 10 and world.hum.SeatPart == mockSeat, "vel=" .. tostring(mockSeat.AssemblyLinearVelocity.Magnitude))
+check("Native Vehicle Speed/Accel/TurnRate boosted without ejecting",
+    mockCar:GetAttribute("Speed") == 150 and mockCar:GetAttribute("Accel") >= 3.5 and world.hum.SeatPart == mockSeat,
+    "spd=" .. tostring(mockCar:GetAttribute("Speed")))
 world.hum.SeatPart = nil
-world.UIS.IsKeyDown = function() return false end
 world.paintSig:Fire()
 check("DrawingImmediate ESP painted markers", world.getPaintDraws() > 0, "draws=" .. world.getPaintDraws())
 world.lp.Idled:Fire()
@@ -234,7 +237,7 @@ if probeSource then
         local okP, errP = pcall(pChunk)
         check("probe.lua executes cleanly", okP, errP)
         local rep = pWorld.getVfs()["lamatanza_stm_probe.txt"]
-        check("probe.lua writes lamatanza_stm_probe.txt & copies clipboard", type(rep) == "string" and rep == pWorld.getClipboard() and string.find(rep, "TARGETED PROBE", 1, true) ~= nil)
+        check("probe.lua writes lamatanza_stm_probe.txt & copies clipboard", type(rep) == "string" and rep == pWorld.getClipboard() and string.find(rep, "FAST PROBE", 1, true) ~= nil)
     end
 end
 

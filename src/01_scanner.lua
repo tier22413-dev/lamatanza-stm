@@ -211,30 +211,74 @@ local function createScanner(Compat, State)
         local lp = Players and Players.LocalPlayer
         if not lp then return end
         local st = State.stats
-        local signals = {}
 
+        -- Direct verified Sweep The Moon LocalPlayer & Vehicle attributes (highest accuracy!)
+        local foundCanCur, foundCanMax = nil, nil
+        local foundCash, foundShards = false, false
+        pcall(function()
+            local money = lp:GetAttribute("Money")
+            if type(money) == "number" then
+                st.cash = money
+                foundCash = true
+            end
+            local persist = lp:GetAttribute("Persist")
+            if type(persist) == "number" then
+                st.shards = persist
+                foundShards = true
+            end
+            local hudMoon = lp:GetAttribute("HudMoonText")
+            if type(hudMoon) == "string" then
+                local mp = hudMoon:match("(%d+%.?%d*)%s*%%")
+                if mp and tonumber(mp) then
+                    st.cleanPct = math.clamp(tonumber(mp), 0, 100)
+                end
+            end
+
+            -- If seated in a Vehicle, read Vehicle's Kg / MaxKg / Fill / VehicleFull!
+            local seat = S.getCurrentVehicleSeat()
+            local vehModel = seat and seat.Parent
+            if vehModel and vehModel:IsA("Model") and type(vehModel:GetAttribute("MaxKg")) == "number" then
+                local vKg = tonumber(vehModel:GetAttribute("Kg")) or 0
+                local vMax = tonumber(vehModel:GetAttribute("MaxKg")) or 1
+                foundCanCur = vKg
+                foundCanMax = vMax
+                if vehModel:GetAttribute("VehicleFull") == true then
+                    st.canisterPct = 100
+                end
+            else
+                local tank = lp:GetAttribute("Tank")
+                local tankCap = lp:GetAttribute("TankCapacity")
+                if type(tank) == "number" and type(tankCap) == "number" and tankCap > 0 then
+                    foundCanCur = tank
+                    foundCanMax = tankCap
+                end
+                if lp:GetAttribute("TankFull") == true then
+                    st.canisterPct = 100
+                end
+            end
+        end)
+
+        local signals = {}
         collectNumericSignals(lp, 0, signals)
         local char = lp.Character
         if char then collectNumericSignals(char, 0, signals) end
         local tool = S.getEquippedTool()
         if tool then collectNumericSignals(tool, 0, signals) end
 
-        local foundCanCur, foundCanMax = nil, nil
-        local foundCash, foundShards = false, false
         for _, sig in ipairs(signals) do
             local n, v = sig.name, sig.val
             if type(v) == "number" and v == v and v < 1e15 then
                 local isNoise = containsAny(n, { "id", "time", "tick", "seed", "color", "hash", "version", "index", "upgrade", "level", "tier", "width", "height", "size", "radius", "speed", "power" })
                 if not isNoise then
-                    if containsAny(n, { "cash", "money", "coin", "bucks" }) then
+                    if not foundCash and containsAny(n, { "cash", "money", "coin", "bucks" }) then
                         st.cash = v
                         foundCash = true
-                    elseif containsAny(n, { "shard", "gem" }) then
+                    elseif not foundShards and containsAny(n, { "shard", "gem" }) then
                         st.shards = v
                         foundShards = true
-                    elseif containsAny(n, { "maxcanister", "canistermax", "maxcapacity", "maxtank", "capacity", "maxdust" }) and v > 0 and v <= 1e9 then
+                    elseif foundCanMax == nil and containsAny(n, { "maxcanister", "canistermax", "maxcapacity", "maxtank", "capacity", "maxdust" }) and v > 0 and v <= 1e9 then
                         foundCanMax = v
-                    elseif (n == "canister" or n == "tank" or n == "dust" or n == "canisterfill" or n == "tankfill" or n == "stored" or n == "cargo") and v >= 0 and v <= 1e9 then
+                    elseif foundCanCur == nil and (n == "canister" or n == "tank" or n == "dust" or n == "canisterfill" or n == "tankfill" or n == "stored" or n == "cargo") and v >= 0 and v <= 1e9 then
                         foundCanCur = v
                     elseif containsAny(n, { "moonclean", "cleanpercent", "cleanpct" }) then
                         st.cleanPct = math.clamp(v <= 1 and v > 0 and (v * 100) or v, 0, 100)

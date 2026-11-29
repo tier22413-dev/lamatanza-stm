@@ -871,30 +871,74 @@ local function createScanner(Compat, State)
         local lp = Players and Players.LocalPlayer
         if not lp then return end
         local st = State.stats
-        local signals = {}
 
+        -- Direct verified Sweep The Moon LocalPlayer & Vehicle attributes (highest accuracy!)
+        local foundCanCur, foundCanMax = nil, nil
+        local foundCash, foundShards = false, false
+        pcall(function()
+            local money = lp:GetAttribute("Money")
+            if type(money) == "number" then
+                st.cash = money
+                foundCash = true
+            end
+            local persist = lp:GetAttribute("Persist")
+            if type(persist) == "number" then
+                st.shards = persist
+                foundShards = true
+            end
+            local hudMoon = lp:GetAttribute("HudMoonText")
+            if type(hudMoon) == "string" then
+                local mp = hudMoon:match("(%d+%.?%d*)%s*%%")
+                if mp and tonumber(mp) then
+                    st.cleanPct = math.clamp(tonumber(mp), 0, 100)
+                end
+            end
+
+            -- If seated in a Vehicle, read Vehicle's Kg / MaxKg / Fill / VehicleFull!
+            local seat = S.getCurrentVehicleSeat()
+            local vehModel = seat and seat.Parent
+            if vehModel and vehModel:IsA("Model") and type(vehModel:GetAttribute("MaxKg")) == "number" then
+                local vKg = tonumber(vehModel:GetAttribute("Kg")) or 0
+                local vMax = tonumber(vehModel:GetAttribute("MaxKg")) or 1
+                foundCanCur = vKg
+                foundCanMax = vMax
+                if vehModel:GetAttribute("VehicleFull") == true then
+                    st.canisterPct = 100
+                end
+            else
+                local tank = lp:GetAttribute("Tank")
+                local tankCap = lp:GetAttribute("TankCapacity")
+                if type(tank) == "number" and type(tankCap) == "number" and tankCap > 0 then
+                    foundCanCur = tank
+                    foundCanMax = tankCap
+                end
+                if lp:GetAttribute("TankFull") == true then
+                    st.canisterPct = 100
+                end
+            end
+        end)
+
+        local signals = {}
         collectNumericSignals(lp, 0, signals)
         local char = lp.Character
         if char then collectNumericSignals(char, 0, signals) end
         local tool = S.getEquippedTool()
         if tool then collectNumericSignals(tool, 0, signals) end
 
-        local foundCanCur, foundCanMax = nil, nil
-        local foundCash, foundShards = false, false
         for _, sig in ipairs(signals) do
             local n, v = sig.name, sig.val
             if type(v) == "number" and v == v and v < 1e15 then
                 local isNoise = containsAny(n, { "id", "time", "tick", "seed", "color", "hash", "version", "index", "upgrade", "level", "tier", "width", "height", "size", "radius", "speed", "power" })
                 if not isNoise then
-                    if containsAny(n, { "cash", "money", "coin", "bucks" }) then
+                    if not foundCash and containsAny(n, { "cash", "money", "coin", "bucks" }) then
                         st.cash = v
                         foundCash = true
-                    elseif containsAny(n, { "shard", "gem" }) then
+                    elseif not foundShards and containsAny(n, { "shard", "gem" }) then
                         st.shards = v
                         foundShards = true
-                    elseif containsAny(n, { "maxcanister", "canistermax", "maxcapacity", "maxtank", "capacity", "maxdust" }) and v > 0 and v <= 1e9 then
+                    elseif foundCanMax == nil and containsAny(n, { "maxcanister", "canistermax", "maxcapacity", "maxtank", "capacity", "maxdust" }) and v > 0 and v <= 1e9 then
                         foundCanMax = v
-                    elseif (n == "canister" or n == "tank" or n == "dust" or n == "canisterfill" or n == "tankfill" or n == "stored" or n == "cargo") and v >= 0 and v <= 1e9 then
+                    elseif foundCanCur == nil and (n == "canister" or n == "tank" or n == "dust" or n == "canisterfill" or n == "tankfill" or n == "stored" or n == "cargo") and v >= 0 and v <= 1e9 then
                         foundCanCur = v
                     elseif containsAny(n, { "moonclean", "cleanpercent", "cleanpct" }) then
                         st.cleanPct = math.clamp(v <= 1 and v > 0 and (v * 100) or v, 0, 100)
@@ -2539,6 +2583,54 @@ local function createPlayerEsp(Compat, State, Scanner)
     local boundHumanoid = nil
     local speedSignalConn = nil
     local settingSpeedGuard = false
+    local vehicleOrigAttrs = {} -- [Model] = { Speed = num, Accel = num, TurnRate = num, Reverse = num }
+
+    local function applyVehicleModelBoost(vehModel, enable)
+        if not vehModel or not vehModel:IsA("Model") then return end
+        if enable then
+            if not vehicleOrigAttrs[vehModel] then
+                vehicleOrigAttrs[vehModel] = {
+                    Speed    = vehModel:GetAttribute("Speed"),
+                    Accel    = vehModel:GetAttribute("Accel"),
+                    TurnRate = vehModel:GetAttribute("TurnRate"),
+                    Reverse  = vehModel:GetAttribute("Reverse"),
+                }
+            end
+            local targetSpd = math.max(30, State.cfg.vehicle_speed or 135)
+            pcall(function()
+                if vehModel:GetAttribute("Speed") ~= targetSpd then
+                    vehModel:SetAttribute("Speed", targetSpd)
+                end
+                if (tonumber(vehModel:GetAttribute("Accel")) or 0) < 3.5 then
+                    vehModel:SetAttribute("Accel", 3.5)
+                end
+                if (tonumber(vehModel:GetAttribute("TurnRate")) or 0) < 2.4 then
+                    vehModel:SetAttribute("TurnRate", 2.4)
+                end
+                if (tonumber(vehModel:GetAttribute("Reverse")) or 0) < 0.9 then
+                    vehModel:SetAttribute("Reverse", 0.9)
+                end
+            end)
+        elseif vehicleOrigAttrs[vehModel] then
+            local orig = vehicleOrigAttrs[vehModel]
+            pcall(function()
+                if orig.Speed ~= nil then vehModel:SetAttribute("Speed", orig.Speed) end
+                if orig.Accel ~= nil then vehModel:SetAttribute("Accel", orig.Accel) end
+                if orig.TurnRate ~= nil then vehModel:SetAttribute("TurnRate", orig.TurnRate) end
+                if orig.Reverse ~= nil then vehModel:SetAttribute("Reverse", orig.Reverse) end
+            end)
+            vehicleOrigAttrs[vehModel] = nil
+        end
+    end
+
+    local function restoreAllVehicles()
+        for m, _ in pairs(vehicleOrigAttrs) do
+            if m and m.Parent then
+                applyVehicleModelBoost(m, false)
+            end
+        end
+        table.clear(vehicleOrigAttrs)
+    end
 
     local function desiredWalkSpeed()
         if State.cfg.fly_enabled then return nil end
@@ -2653,9 +2745,13 @@ local function createPlayerEsp(Compat, State, Scanner)
         if not char or not hrp or not hum then return end
         local seat = Scanner.getCurrentVehicleSeat()
 
-        -- Vehicle / Sweeper / Rover Boost (works on BOTH VehicleSeat and plain Seat; never ejects driver!)
+        -- Vehicle / Sweeper / Rover Boost (native Sweep The Moon Speed/Accel/TurnRate/Reverse attributes — zero ejects!)
         if seat then
+            local vehModel = seat.Parent
             if State.cfg.vehicle_boost or State.cfg.auto_100_moon then
+                if vehModel and vehModel:IsA("Model") then
+                    applyVehicleModelBoost(vehModel, true)
+                end
                 local targetSpd = math.max(30, State.cfg.vehicle_speed or 135)
                 if seat:IsA("VehicleSeat") then
                     pcall(function()
@@ -2668,47 +2764,25 @@ local function createPlayerEsp(Compat, State, Scanner)
                         end
                     end)
                 end
+            elseif vehModel and vehModel:IsA("Model") then
+                applyVehicleModelBoost(vehModel, false)
+            end
+            -- Never touch WalkSpeed, JumpPower, Fly, Noclip, or hrp.CFrame while seated!
+            return
+        elseif next(vehicleOrigAttrs) ~= nil and not State.cfg.vehicle_boost and not State.cfg.auto_100_moon then
+            restoreAllVehicles()
+        end
 
-                local throttle = 0
-                pcall(function()
-                    if seat:IsA("VehicleSeat") then
-                        throttle = tonumber(seat.ThrottleFloat) or tonumber(seat.Throttle) or 0
+        -- Also boost parked Sweep The Moon vehicles' Speed attributes preemptively when Vehicle Boost is ON
+        if State.cfg.vehicle_boost and Workspace then
+            local vehFolder = Workspace:FindFirstChild("Vehicles")
+            if vehFolder then
+                for _, vm in ipairs(vehFolder:GetChildren()) do
+                    if vm:IsA("Model") and vm:GetAttribute("Speed") ~= nil then
+                        applyVehicleModelBoost(vm, true)
                     end
-                end)
-                if math.abs(throttle) < 0.05 and UIS then
-                    if UIS:IsKeyDown(Enum.KeyCode.W) then throttle = 1
-                    elseif UIS:IsKeyDown(Enum.KeyCode.S) then throttle = -1 end
-                end
-
-                if math.abs(throttle) > 0.05 then
-                    local rootPart = nil
-                    pcall(function() rootPart = seat.AssemblyRootPart end)
-                    if not rootPart then
-                        local vehModel = seat.Parent
-                        if vehModel and vehModel:IsA("Model") and vehModel.PrimaryPart then
-                            rootPart = vehModel.PrimaryPart
-                        else
-                            rootPart = seat
-                        end
-                    end
-                    pcall(function()
-                        -- Always use seat.CFrame.LookVector so W always pushes in the driver's forward direction
-                        local lv = seat.CFrame.LookVector
-                        local flat = Vector3.new(lv.X, 0, lv.Z)
-                        if flat.Magnitude > 0.01 then
-                            local dir = flat.Unit * (throttle > 0 and 1 or -0.65)
-                            local curVel = rootPart.AssemblyLinearVelocity
-                            local desired = Vector3.new(dir.X * targetSpd, curVel.Y, dir.Z * targetSpd)
-                            local blend = math.clamp((dt or 0.016) * 8.0, 0.08, 0.35)
-                            local nx = curVel.X + (desired.X - curVel.X) * blend
-                            local nz = curVel.Z + (desired.Z - curVel.Z) * blend
-                            rootPart.AssemblyLinearVelocity = Vector3.new(nx, curVel.Y, nz)
-                        end
-                    end)
                 end
             end
-            -- Never alter WalkSpeed, JumpPower, Fly, or Noclip while seated (prevents unwanted eject!)
-            return
         end
 
         ensureSpeedPropertyLock(hum)
@@ -2985,6 +3059,7 @@ local function createPlayerEsp(Compat, State, Scanner)
 
     function PE.cleanup()
         PE.restoreNoclip()
+        restoreAllVehicles()
         clearFallbackDrawings()
         clearBillboardEsp()
         if paintConn then
