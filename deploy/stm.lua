@@ -446,8 +446,8 @@ function M.defaultConfig()
         speed_enabled     = false,
         walk_speed        = 44,
         jump_power        = 65,
-        vehicle_boost     = false,
-        vehicle_speed     = 140,
+        vehicle_boost     = true,
+        vehicle_speed     = 135,
         fly_enabled       = false,
         fly_speed         = 90,
         noclip            = false,
@@ -1509,6 +1509,21 @@ local function createScanner(Compat, State)
                     table.insert(lines, "  " .. s.Name .. " <" .. s.ClassName .. ">" .. extra .. " sub=" .. tostring(#s:GetChildren()))
                 end
             end
+            local veh = Workspace:FindFirstChild("Vehicles")
+            if veh then
+                local vch = veh:GetChildren()
+                table.insert(lines, string.format("\n-- Vehicles Sample (%d children) --", #vch))
+                for i = 1, math.min(#vch, 4) do
+                    local vm = vch[i]
+                    local parts = {}
+                    for _, d in ipairs(vm:GetDescendants()) do
+                        if d:IsA("Seat") or d:IsA("VehicleSeat") or d:IsA("LinearVelocity") or d:IsA("BodyVelocity") or d:IsA("HingeConstraint") or d:IsA("VectorForce") then
+                            table.insert(parts, d.Name .. "<" .. d.ClassName .. ">")
+                        end
+                    end
+                    table.insert(lines, "  " .. vm.Name .. " <" .. vm.ClassName .. "> drives={" .. table.concat(parts, ", ") .. "}")
+                end
+            end
         end
         if S.stmRemotes.moonStatsRead then
             local okM, resM = pcall(function() return S.stmRemotes.moonStatsRead:InvokeServer() end)
@@ -1516,6 +1531,54 @@ local function createScanner(Compat, State)
                 local kv = {}
                 for k, v in pairs(resM) do table.insert(kv, tostring(k) .. "=" .. tostring(v)) end
                 table.insert(lines, "\n-- MoonStats_Read -- " .. table.concat(kv, ", "))
+            end
+        end
+        if type(decompile) == "function" and type(getscripts) == "function" then
+            local okS, scripts = pcall(getscripts)
+            if okS and type(scripts) == "table" then
+                local kws = { "DustRemotes", "EmptyOut_Set", "UI_ScreenAction", "VehicleStroke", "TakeDust_Take" }
+                local hits = 0
+                table.insert(lines, "\n-- DECOMPILED REMOTE CALLS --")
+                for _, sc in ipairs(scripts) do
+                    if hits >= 6 then break end
+                    if typeof(sc) == "Instance" and (sc:IsA("LocalScript") or sc:IsA("ModuleScript")) then
+                        local full = ""
+                        pcall(function() full = sc:GetFullName() end)
+                        local lf = string.lower(full)
+                        if not string.find(lf, "playermodule") and not string.find(lf, "chat") and not string.find(lf, "rbx") then
+                            local matchedKw = nil
+                            if type(getscriptbytecode) == "function" then
+                                local okB, bc = pcall(getscriptbytecode, sc)
+                                if okB and type(bc) == "string" then
+                                    for _, kw in ipairs(kws) do
+                                        if string.find(bc, kw, 1, true) then
+                                            matchedKw = kw
+                                            break
+                                        end
+                                    end
+                                end
+                            end
+                            if matchedKw then
+                                local okD, src = pcall(decompile, sc)
+                                if okD and type(src) == "string" and #src > 0 then
+                                    hits = hits + 1
+                                    table.insert(lines, "=== [" .. matchedKw .. "] " .. full .. " ===")
+                                    local slines = string.split(src, "\n")
+                                    local pc = 0
+                                    for idx, ln in ipairs(slines) do
+                                        if pc >= 35 then break end
+                                        if string.find(ln, "FireServer", 1, true) or string.find(ln, "InvokeServer", 1, true) or string.find(ln, matchedKw, 1, true) then
+                                            for k = math.max(1, idx - 1), math.min(#slines, idx + 2) do
+                                                table.insert(lines, string.format("L%d: %s", k, slines[k]))
+                                                pc = pc + 1
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
             end
         end
         return table.concat(lines, "\n")
@@ -2588,6 +2651,66 @@ local function createPlayerEsp(Compat, State, Scanner)
     function PE.stepMovement(dt)
         local char, hrp, hum = Scanner.getRootPart()
         if not char or not hrp or not hum then return end
+        local seat = Scanner.getCurrentVehicleSeat()
+
+        -- Vehicle / Sweeper / Rover Boost (works on BOTH VehicleSeat and plain Seat; never ejects driver!)
+        if seat then
+            if State.cfg.vehicle_boost or State.cfg.auto_100_moon then
+                local targetSpd = math.max(30, State.cfg.vehicle_speed or 135)
+                if seat:IsA("VehicleSeat") then
+                    pcall(function()
+                        seat.MaxSpeed = targetSpd
+                        if seat.Torque and seat.Torque < 25000 then
+                            seat.Torque = 25000
+                        end
+                        if seat.TurnSpeed and seat.TurnSpeed < 2.5 then
+                            seat.TurnSpeed = 2.5
+                        end
+                    end)
+                end
+
+                local throttle = 0
+                pcall(function()
+                    if seat:IsA("VehicleSeat") then
+                        throttle = tonumber(seat.ThrottleFloat) or tonumber(seat.Throttle) or 0
+                    end
+                end)
+                if math.abs(throttle) < 0.05 and UIS then
+                    if UIS:IsKeyDown(Enum.KeyCode.W) then throttle = 1
+                    elseif UIS:IsKeyDown(Enum.KeyCode.S) then throttle = -1 end
+                end
+
+                if math.abs(throttle) > 0.05 then
+                    local rootPart = nil
+                    pcall(function() rootPart = seat.AssemblyRootPart end)
+                    if not rootPart then
+                        local vehModel = seat.Parent
+                        if vehModel and vehModel:IsA("Model") and vehModel.PrimaryPart then
+                            rootPart = vehModel.PrimaryPart
+                        else
+                            rootPart = seat
+                        end
+                    end
+                    pcall(function()
+                        -- Always use seat.CFrame.LookVector so W always pushes in the driver's forward direction
+                        local lv = seat.CFrame.LookVector
+                        local flat = Vector3.new(lv.X, 0, lv.Z)
+                        if flat.Magnitude > 0.01 then
+                            local dir = flat.Unit * (throttle > 0 and 1 or -0.65)
+                            local curVel = rootPart.AssemblyLinearVelocity
+                            local desired = Vector3.new(dir.X * targetSpd, curVel.Y, dir.Z * targetSpd)
+                            local blend = math.clamp((dt or 0.016) * 8.0, 0.08, 0.35)
+                            local nx = curVel.X + (desired.X - curVel.X) * blend
+                            local nz = curVel.Z + (desired.Z - curVel.Z) * blend
+                            rootPart.AssemblyLinearVelocity = Vector3.new(nx, curVel.Y, nz)
+                        end
+                    end)
+                end
+            end
+            -- Never alter WalkSpeed, JumpPower, Fly, or Noclip while seated (prevents unwanted eject!)
+            return
+        end
+
         ensureSpeedPropertyLock(hum)
 
         -- Enforce fast WalkSpeed while sweeping with Toothbrush/Brush/any Tool OR custom WalkSpeed
@@ -2603,37 +2726,6 @@ local function createPlayerEsp(Compat, State, Scanner)
                     hum.UseJumpPower = true
                     hum.JumpPower = State.cfg.jump_power
                 end)
-            end
-        end
-
-        -- Vehicle / Sweeper / Rover Boost (MaxSpeed + Torque + TurnSpeed + forward/reverse throttle assist)
-        if State.cfg.vehicle_boost or State.cfg.auto_100_moon then
-            local seat = Scanner.getCurrentVehicleSeat()
-            if seat and seat:IsA("VehicleSeat") then
-                local targetSpd = State.cfg.vehicle_speed or 140
-                seat.MaxSpeed = targetSpd
-                if seat.Torque and seat.Torque < 15000 then
-                    seat.Torque = 15000
-                end
-                if seat.TurnSpeed and seat.TurnSpeed < 2.5 then
-                    seat.TurnSpeed = 2.5
-                end
-                local throttle = tonumber(seat.ThrottleFloat) or tonumber(seat.Throttle) or 0
-                if throttle == 0 and UIS then
-                    if UIS:IsKeyDown(Enum.KeyCode.W) then throttle = 1
-                    elseif UIS:IsKeyDown(Enum.KeyCode.S) then throttle = -1 end
-                end
-                if math.abs(throttle) > 0.05 then
-                    pcall(function()
-                        local lv = seat.CFrame.LookVector
-                        local curVel = seat.AssemblyLinearVelocity
-                        local flat = Vector3.new(lv.X, 0, lv.Z)
-                        if flat.Magnitude > 0.01 then
-                            local dir = flat.Unit * throttle
-                            seat.AssemblyLinearVelocity = Vector3.new(dir.X * targetSpd * 0.72, curVel.Y, dir.Z * targetSpd * 0.72)
-                        end
-                    end)
-                end
             end
         end
 

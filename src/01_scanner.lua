@@ -849,6 +849,21 @@ local function createScanner(Compat, State)
                     table.insert(lines, "  " .. s.Name .. " <" .. s.ClassName .. ">" .. extra .. " sub=" .. tostring(#s:GetChildren()))
                 end
             end
+            local veh = Workspace:FindFirstChild("Vehicles")
+            if veh then
+                local vch = veh:GetChildren()
+                table.insert(lines, string.format("\n-- Vehicles Sample (%d children) --", #vch))
+                for i = 1, math.min(#vch, 4) do
+                    local vm = vch[i]
+                    local parts = {}
+                    for _, d in ipairs(vm:GetDescendants()) do
+                        if d:IsA("Seat") or d:IsA("VehicleSeat") or d:IsA("LinearVelocity") or d:IsA("BodyVelocity") or d:IsA("HingeConstraint") or d:IsA("VectorForce") then
+                            table.insert(parts, d.Name .. "<" .. d.ClassName .. ">")
+                        end
+                    end
+                    table.insert(lines, "  " .. vm.Name .. " <" .. vm.ClassName .. "> drives={" .. table.concat(parts, ", ") .. "}")
+                end
+            end
         end
         if S.stmRemotes.moonStatsRead then
             local okM, resM = pcall(function() return S.stmRemotes.moonStatsRead:InvokeServer() end)
@@ -856,6 +871,54 @@ local function createScanner(Compat, State)
                 local kv = {}
                 for k, v in pairs(resM) do table.insert(kv, tostring(k) .. "=" .. tostring(v)) end
                 table.insert(lines, "\n-- MoonStats_Read -- " .. table.concat(kv, ", "))
+            end
+        end
+        if type(decompile) == "function" and type(getscripts) == "function" then
+            local okS, scripts = pcall(getscripts)
+            if okS and type(scripts) == "table" then
+                local kws = { "DustRemotes", "EmptyOut_Set", "UI_ScreenAction", "VehicleStroke", "TakeDust_Take" }
+                local hits = 0
+                table.insert(lines, "\n-- DECOMPILED REMOTE CALLS --")
+                for _, sc in ipairs(scripts) do
+                    if hits >= 6 then break end
+                    if typeof(sc) == "Instance" and (sc:IsA("LocalScript") or sc:IsA("ModuleScript")) then
+                        local full = ""
+                        pcall(function() full = sc:GetFullName() end)
+                        local lf = string.lower(full)
+                        if not string.find(lf, "playermodule") and not string.find(lf, "chat") and not string.find(lf, "rbx") then
+                            local matchedKw = nil
+                            if type(getscriptbytecode) == "function" then
+                                local okB, bc = pcall(getscriptbytecode, sc)
+                                if okB and type(bc) == "string" then
+                                    for _, kw in ipairs(kws) do
+                                        if string.find(bc, kw, 1, true) then
+                                            matchedKw = kw
+                                            break
+                                        end
+                                    end
+                                end
+                            end
+                            if matchedKw then
+                                local okD, src = pcall(decompile, sc)
+                                if okD and type(src) == "string" and #src > 0 then
+                                    hits = hits + 1
+                                    table.insert(lines, "=== [" .. matchedKw .. "] " .. full .. " ===")
+                                    local slines = string.split(src, "\n")
+                                    local pc = 0
+                                    for idx, ln in ipairs(slines) do
+                                        if pc >= 35 then break end
+                                        if string.find(ln, "FireServer", 1, true) or string.find(ln, "InvokeServer", 1, true) or string.find(ln, matchedKw, 1, true) then
+                                            for k = math.max(1, idx - 1), math.min(#slines, idx + 2) do
+                                                table.insert(lines, string.format("L%d: %s", k, slines[k]))
+                                                pc = pc + 1
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
             end
         end
         return table.concat(lines, "\n")

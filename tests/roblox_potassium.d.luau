@@ -43,3 +43,6 @@ local Drawing: any = _g.Drawing
 local mouse1press: any = _g.mouse1press
 local mouse1release: any = _g.mouse1release
 local isrbxactive: any = _g.isrbxactive
+local decompile: any = _g.decompile
+local getscripts: any = _g.getscripts
+local getscriptbytecode: any = _g.getscriptbytecode

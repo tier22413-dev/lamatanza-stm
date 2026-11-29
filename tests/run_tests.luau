@@ -102,6 +102,23 @@ api.State.cfg.walk_speed = 64
 api.State.cfg.esp_enabled = true
 api.PlayerEsp.stepMovement(0.016)
 check("WalkSpeed applied", world.hum.WalkSpeed == 64)
+
+-- Test universal manual Vehicle Boost on a plain Seat (without ejecting driver!)
+local mockCar = world.env.Instance.new("Model")
+mockCar.Name = "RoverCar"
+local mockSeat = world.env.Instance.new("Seat")
+mockSeat.Name = "DriverSeat"
+mockSeat.Parent = mockCar
+mockSeat.CFrame = world.env.CFrame.new(0, 3, 0)
+mockSeat.AssemblyLinearVelocity = world.env.Vector3.zero
+world.hum.SeatPart = mockSeat
+world.UIS.IsKeyDown = function(_, key) return key == Enum.KeyCode.W end
+api.State.cfg.vehicle_boost = true
+api.State.cfg.vehicle_speed = 150
+api.PlayerEsp.stepMovement(0.05)
+check("Manual Vehicle Boost accelerates plain Seat smoothly without ejecting", mockSeat.AssemblyLinearVelocity.Magnitude > 10 and world.hum.SeatPart == mockSeat, "vel=" .. tostring(mockSeat.AssemblyLinearVelocity.Magnitude))
+world.hum.SeatPart = nil
+world.UIS.IsKeyDown = function() return false end
 world.paintSig:Fire()
 check("DrawingImmediate ESP painted markers", world.getPaintDraws() > 0, "draws=" .. world.getPaintDraws())
 world.lp.Idled:Fire()
