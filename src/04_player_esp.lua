@@ -76,9 +76,12 @@ local function createPlayerEsp(Compat, State, Scanner)
         if State.cfg.speed_enabled then
             return State.cfg.walk_speed or 44
         end
+        if State.cfg.auto_sweep or State.cfg.auto_100_moon then
+            return math.max(State.cfg.sweep_speed_val or 65, math.min(State.cfg.glide_speed or 115, 125))
+        end
         if State.cfg.sweep_speed_boost then
             local holdingTool = Scanner.getEquippedTool() ~= nil
-            if holdingTool or State.cfg.auto_sweep or State.cfg.auto_100_moon then
+            if holdingTool then
                 return State.cfg.sweep_speed_val or 65
             end
         end

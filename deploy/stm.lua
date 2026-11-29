@@ -1939,6 +1939,13 @@ local function createFarm(Compat, State, Scanner)
     local lastSweepRemotePulse = 0
     local lastDustRescanAt = 0
     local lastDustRescanOrigin = nil
+    local lastClickPulseAt = 0
+    local activeSweepDesired = false
+    local activeAimDir = nil
+    local activeAimGroundY = nil
+    local moveStuckPos = nil
+    local moveStuckAt = 0
+    local renderConn = nil
     local cleanTimestamps = {}
     local holdingMouse = false
     local driveKeyDown = { W = false, A = false, S = false, D = false }
@@ -2030,43 +2037,59 @@ local function createFarm(Compat, State, Scanner)
 
     -- Groups live DustWedge/DustRect parts into exact 16x16 grid squares (Economy.units.cellStuds = 16 -> earns Tile Bonus!)
     local SECTOR_SIZE = 16
-    function F.buildSectorJob(gx, gz, avgY)
-        local minX = gx * SECTOR_SIZE + 1.0
-        local maxX = (gx + 1) * SECTOR_SIZE - 1.0
-        local minZ = gz * SECTOR_SIZE + 1.0
-        local maxZ = (gz + 1) * SECTOR_SIZE - 1.0
+    function F.buildSectorJob(gx, gz, avgY, bMinX, bMaxX, bMinZ, bMaxZ)
+        local cMinX = gx * SECTOR_SIZE
+        local cMaxX = (gx + 1) * SECTOR_SIZE
+        local cMinZ = gz * SECTOR_SIZE
+        local cMaxZ = (gz + 1) * SECTOR_SIZE
+        local minX = math.clamp((bMinX or (cMinX + 1.2)) - 0.5, cMinX + 0.8, cMaxX - 1.5)
+        local maxX = math.clamp((bMaxX or (cMaxX - 1.2)) + 0.5, cMinX + 1.5, cMaxX - 0.8)
+        local minZ = math.clamp((bMinZ or (cMinZ + 1.2)) - 0.5, cMinZ + 0.8, cMaxZ - 1.5)
+        local maxZ = math.clamp((bMaxZ or (cMaxZ - 1.2)) + 0.5, cMinZ + 1.5, cMaxZ - 0.8)
+        if maxX < minX + 1 then minX, maxX = cMinX + 1.2, cMaxX - 1.2 end
+        if maxZ < minZ + 1 then minZ, maxZ = cMinZ + 1.2, cMaxZ - 1.2 end
+
         local lp = Compat.service("Players") and Compat.service("Players").LocalPlayer
         local broomW = lp and tonumber(lp:GetAttribute("BroomWidth")) or 1.4
-        -- Overlap passes by ~20% so zero dust slivers remain inside the 16x16 square
-        local laneW = math.clamp(broomW * 0.80, 1.8, 4.4)
+        -- Scale lane spacing directly to current Brush Width (T-Bar 5.7 -> 2-3 fast lanes, Broom 2.6 -> 4, Toothbrush 0.3 -> max 6)
+        local laneW = math.clamp(broomW * 0.85, 1.4, 4.8)
 
         local waypoints = {}
-        local rows = math.max(2, math.floor((maxZ - minZ) / laneW) + 1)
-        local segLen = 5.5
-        for r = 0, rows - 1 do
-            local z = minZ + (r / (rows - 1)) * (maxZ - minZ)
-            local leftToRight = (r % 2 == 0)
-            local x0 = leftToRight and minX or maxX
-            local x1 = leftToRight and maxX or minX
-            local distX = math.abs(x1 - x0)
-            local steps = math.max(1, math.ceil(distX / segLen))
-            for s = 0, steps do
-                local alpha = s / steps
-                local x = x0 + (x1 - x0) * alpha
-                table.insert(waypoints, Vector3.new(x, avgY or 2, z))
+        local spanX = maxX - minX
+        local spanZ = maxZ - minZ
+        if spanX >= spanZ then
+            local rows = math.clamp(math.floor(spanZ / laneW) + 1, 2, 6)
+            for r = 0, rows - 1 do
+                local z = minZ + (r / math.max(1, rows - 1)) * spanZ
+                local leftToRight = (r % 2 == 0)
+                local x0 = leftToRight and minX or maxX
+                local x1 = leftToRight and maxX or minX
+                table.insert(waypoints, Vector3.new(x0, avgY or 2, z))
+                table.insert(waypoints, Vector3.new(x1, avgY or 2, z))
+            end
+        else
+            local cols = math.clamp(math.floor(spanX / laneW) + 1, 2, 6)
+            for c = 0, cols - 1 do
+                local x = minX + (c / math.max(1, cols - 1)) * spanX
+                local topToBot = (c % 2 == 0)
+                local z0 = topToBot and minZ or maxZ
+                local z1 = topToBot and maxZ or minZ
+                table.insert(waypoints, Vector3.new(x, avgY or 2, z0))
+                table.insert(waypoints, Vector3.new(x, avgY or 2, z1))
             end
         end
+
         return {
             isSector = true,
             sKey = string.format("S_%d_%d", gx, gz),
             label = string.format("S(%d,%d)", gx, gz),
             gx = gx,
             gz = gz,
-            minX = gx * SECTOR_SIZE,
-            maxX = (gx + 1) * SECTOR_SIZE,
-            minZ = gz * SECTOR_SIZE,
-            maxZ = (gz + 1) * SECTOR_SIZE,
-            pos = Vector3.new(gx * SECTOR_SIZE + SECTOR_SIZE * 0.5, avgY or 2, gz * SECTOR_SIZE + SECTOR_SIZE * 0.5),
+            minX = cMinX,
+            maxX = cMaxX,
+            minZ = cMinZ,
+            maxZ = cMaxZ,
+            pos = Vector3.new(cMinX + SECTOR_SIZE * 0.5, avgY or 2, cMinZ + SECTOR_SIZE * 0.5),
             waypoints = waypoints,
             wpIdx = 1,
             cleanupDone = false,
@@ -2117,11 +2140,18 @@ local function createFarm(Compat, State, Scanner)
                     if not exp or exp <= now then
                         local b = buckets[sKey]
                         if not b then
-                            b = { gx = gx, gz = gz, sKey = sKey, count = 0, sumY = 0 }
+                            b = {
+                                gx = gx, gz = gz, sKey = sKey, count = 0, sumY = 0,
+                                bMinX = lp.X, bMaxX = lp.X, bMinZ = lp.Z, bMaxZ = lp.Z,
+                            }
                             buckets[sKey] = b
                         end
                         b.count = b.count + 1
                         b.sumY = b.sumY + lp.Y
+                        if lp.X < b.bMinX then b.bMinX = lp.X end
+                        if lp.X > b.bMaxX then b.bMaxX = lp.X end
+                        if lp.Z < b.bMinZ then b.bMinZ = lp.Z end
+                        if lp.Z > b.bMaxZ then b.bMaxZ = lp.Z end
                     end
                 end
             end
@@ -2135,7 +2165,6 @@ local function createFarm(Compat, State, Scanner)
             local dx = cx - origin.X
             local dz = cz - origin.Z
             local d = math.sqrt(dx * dx + dz * dz)
-            -- Slight bias for sectors with dense dust so we don't chase single tiny slivers while big dirty squares sit right beside us
             local scoreDist = d - math.min(b.count, 10) * 1.2
             if scoreDist < bestDist then
                 bestDist = scoreDist
@@ -2144,7 +2173,7 @@ local function createFarm(Compat, State, Scanner)
         end
 
         if not best then return nil end
-        return F.buildSectorJob(best.gx, best.gz, best.sumY / math.max(1, best.count))
+        return F.buildSectorJob(best.gx, best.gz, best.sumY / math.max(1, best.count), best.bMinX, best.bMaxX, best.bMinZ, best.bMaxZ)
     end
 
     local EXPLORE_OFFSETS = {
@@ -2162,6 +2191,8 @@ local function createFarm(Compat, State, Scanner)
     end
 
     function F.releaseHold()
+        activeSweepDesired = false
+        activeAimDir = nil
         F.releaseDriveKeys()
         if holdingMouse then
             holdingMouse = false
@@ -2170,8 +2201,13 @@ local function createFarm(Compat, State, Scanner)
             end
             pcall(function()
                 local vim = Compat.service("VirtualInputManager")
+                local ws = Compat.service("Workspace")
+                local cam = ws and ws.CurrentCamera
+                local vp = cam and cam.ViewportSize
+                local cx = vp and (vp.X * 0.5) or 0
+                local cy = vp and (vp.Y * 0.5) or 0
                 if vim and vim.SendMouseButtonEvent then
-                    vim:SendMouseButtonEvent(0, 0, 0, false, game, 0)
+                    vim:SendMouseButtonEvent(cx, cy, 0, false, game, 0)
                 end
             end)
         end
@@ -2190,14 +2226,19 @@ local function createFarm(Compat, State, Scanner)
         local cam = ws and ws.CurrentCamera
         if not cam or not CFrame.lookAt then return end
         local aimMode = lp and lp:GetAttribute("AimMode")
-        -- ClientSystems.Dust L1806 blocks sweeping whenever AimMode == "look" and AimOk == false!
-        -- Aim steadily 5.5 studs ahead on the ground (~40 deg pitch) so ALL brush sizes get AimOk=true without -89 deg flipping!
+        -- Lock pitch steadily downward (~38 deg, 5.2 studs ahead on the ground) on RenderStepped so AimOk == true ALWAYS!
         if aimMode == "look" or aimMode == nil then
             local _, hrp = Scanner.getRootPart()
             if hrp then
                 local headOrigin = cam.CFrame.Position
-                local fwd = (forwardDir and forwardDir.Magnitude > 0.05) and Vector3.new(forwardDir.X, 0, forwardDir.Z).Unit or Vector3.new(0, 0, -1)
-                local targetGround = Vector3.new(hrp.Position.X + fwd.X * 5.5, (groundY or hrp.Position.Y - 3) - 0.1, hrp.Position.Z + fwd.Z * 5.5)
+                local fwd = (forwardDir and forwardDir.Magnitude > 0.05) and Vector3.new(forwardDir.X, 0, forwardDir.Z).Unit or hrp.CFrame.LookVector
+                local flatFwd = Vector3.new(fwd.X, 0, fwd.Z)
+                if flatFwd.Magnitude > 0.01 then
+                    flatFwd = flatFwd.Unit
+                else
+                    flatFwd = Vector3.new(0, 0, -1)
+                end
+                local targetGround = Vector3.new(hrp.Position.X + flatFwd.X * 5.2, (groundY or hrp.Position.Y - 3) - 0.15, hrp.Position.Z + flatFwd.Z * 5.2)
                 pcall(function()
                     cam.CFrame = CFrame.lookAt(headOrigin, targetGround)
                 end)
@@ -2205,7 +2246,86 @@ local function createFarm(Compat, State, Scanner)
         end
     end
 
+    local function pulsePhysicalClickHold()
+        local lp = Compat.service("Players") and Compat.service("Players").LocalPlayer
+        local uis = Compat.service("UserInputService")
+        local ws = Compat.service("Workspace")
+        local cam = ws and ws.CurrentCamera
+        local cursorFree = false
+        pcall(function()
+            cursorFree = lp and (lp:GetAttribute("CursorFree") == true) or false
+        end)
+        -- If menu is hidden and cursor was unlocked, re-lock center so Brushes.setSweepGate allows sweeping!
+        if cursorFree and not State.cfg.menu_visible and uis then
+            pcall(function()
+                if Enum and Enum.MouseBehavior then
+                    uis.MouseBehavior = Enum.MouseBehavior.LockCenter
+                end
+            end)
+            cursorFree = false
+        end
+        if cursorFree and State.cfg.menu_visible then
+            return
+        end
+        if type(isrbxactive) == "function" then
+            local okAct, rAct = pcall(isrbxactive)
+            if okAct and rAct == false then
+                return
+            end
+        end
+
+        local realDown = false
+        if uis and uis.IsMouseButtonPressed then
+            local okD, resD = pcall(function() return uis:IsMouseButtonPressed(Enum.UserInputType.MouseButton1) end)
+            if okD then realDown = (resD == true) end
+        end
+
+        local sweepingNow = lp and lp:GetAttribute("Sweeping") == true
+        local now = os.clock()
+        if (not realDown or (not sweepingNow and (now - lastClickPulseAt) >= 0.45)) and (now - lastClickPulseAt) >= 0.14 then
+            lastClickPulseAt = now
+            holdingMouse = true
+            local vp = cam and cam.ViewportSize
+            local cx = vp and (vp.X * 0.5) or 400
+            local cy = vp and (vp.Y * 0.5) or 300
+            if type(mouse1press) == "function" then
+                pcall(mouse1press)
+            end
+            pcall(function()
+                local vim = Compat.service("VirtualInputManager")
+                if vim and vim.SendMouseButtonEvent then
+                    vim:SendMouseButtonEvent(cx, cy, 0, true, game, 0)
+                end
+            end)
+        end
+    end
+
+    -- Keeps camera aimed downward at the floor & LMB pressed at 60fps RenderStepped (never overwritten by CameraScript!)
+    local function ensureRenderSteppedKeeper()
+        if renderConn then return end
+        local rs = Compat.service("RunService")
+        if rs and rs.RenderStepped then
+            renderConn = rs.RenderStepped:Connect(function()
+                if not State.running then
+                    if renderConn then pcall(function() renderConn:Disconnect() end) renderConn = nil end
+                    return
+                end
+                if activeSweepDesired and not State.shopBusy and not Scanner.getCurrentVehicleSeat() then
+                    if activeAimDir then
+                        aimCameraAtDust(activeAimDir, activeAimGroundY)
+                    end
+                    pulsePhysicalClickHold()
+                end
+            end)
+            Compat.trackConn(State, renderConn)
+        end
+    end
+
     local function syncHoldSweep(forwardDir, groundY)
+        ensureRenderSteppedKeeper()
+        activeSweepDesired = true
+        activeAimDir = forwardDir
+        activeAimGroundY = groundY
         local lp = Compat.service("Players") and Compat.service("Players").LocalPlayer
         pcall(function()
             if lp and lp:GetAttribute("SweepReady") == true then
@@ -2213,42 +2333,8 @@ local function createFarm(Compat, State, Scanner)
                 lp:SetAttribute("SweepToggle", true)
             end
         end)
-        if forwardDir then
-            aimCameraAtDust(forwardDir, groundY)
-        end
-        local cursorFree = false
-        pcall(function()
-            cursorFree = lp and (lp:GetAttribute("CursorFree") == true) or false
-        end)
-        if cursorFree and State.cfg.menu_visible then
-            if holdingMouse then
-                F.releaseHold()
-            end
-            return
-        end
-        local active = true
-        if type(isrbxactive) == "function" then
-            local ok, r = pcall(isrbxactive)
-            if ok then active = (r == true) end
-        end
-        if active and not holdingMouse then
-            holdingMouse = true
-            if type(mouse1press) == "function" then
-                pcall(mouse1press)
-            else
-                pcall(function()
-                    local vim = Compat.service("VirtualInputManager")
-                    if vim and vim.SendMouseButtonEvent then
-                        vim:SendMouseButtonEvent(0, 0, 0, true, game, 0)
-                    end
-                end)
-            end
-        elseif not active and holdingMouse then
-            holdingMouse = false
-            if type(mouse1release) == "function" then
-                pcall(mouse1release)
-            end
-        end
+        aimCameraAtDust(forwardDir, groundY)
+        pulsePhysicalClickHold()
     end
 
     local function getMoverTarget()
@@ -2995,28 +3081,44 @@ local function createFarm(Compat, State, Scanner)
         local glideSpeed = math.max(35, State.cfg.glide_speed or 115)
         local maxStep = math.min(glideSpeed * dt, 10)
 
-        -- Only release & warp across genuine gaps (> 45 studs) so Brush stays held smoothly across neighboring squares!
-        if currentJob.wpIdx == 1 and dist > 45 then
+        -- Only release & warp across genuine gaps (> 36 studs) so walking inside each square stays silky smooth!
+        if currentJob.wpIdx == 1 and dist > 36 then
             F.releaseHold()
             local lookInit = wps[2] or (wp + Vector3.new(1, 0, 0) * 4)
             placeAtGround(wp, lookInit, false)
+            moveStuckPos = wp
+            moveStuckAt = now
             currentJob.wpIdx = math.min(#wps, 2)
             Compat.setStatus(State, string.format("[WARP] %s -> dust", currentJob.label or (tile and tile.quad or "Sector")))
             return
         end
 
-        -- Engage brush & aim 5.5 studs ahead along movement direction (works smoothly for ALL brushes 0.3..5.7w!)
+        -- Engage RenderStepped floor aim & self-healing LMB click keeper
         local gyAim = Scanner.getGroundY(wp.X, wp.Z, wp.Y)
         local travelDir = dist > 0.05 and delta.Unit or hrp.CFrame.LookVector
         syncHoldSweep(travelDir, gyAim)
 
-        if mode == "Smart MoveTo" and hum then
-            if hum.WalkSpeed < glideSpeed then
-                hum.WalkSpeed = math.min(glideSpeed, 140)
+        -- Inside 16x16 Sectors (or Smart MoveTo): RUN smoothly with Humanoid:MoveTo (zero 180° CFrame snapping, zero drift!)
+        local useSmoothWalk = (hum ~= nil) and (mode == "Smart MoveTo" or (currentJob.isSector and hum.MoveTo ~= nil))
+        if useSmoothWalk and hum then
+            local targetSpd = math.clamp(glideSpeed, 40, 125)
+            if hum.WalkSpeed < targetSpd then
+                hum.WalkSpeed = targetSpd
             end
-            pcall(function() hum:MoveTo(Vector3.new(wp.X, gyAim, wp.Z)) end)
-            if dist <= 3.5 then
+            local dest = Vector3.new(wp.X, gyAim, wp.Z)
+            pcall(function() hum:MoveTo(dest) end)
+            if not moveStuckPos or (prevPos - moveStuckPos).Magnitude > 1.2 then
+                moveStuckPos = prevPos
+                moveStuckAt = now
+            elseif (now - moveStuckAt) > 1.25 then
+                -- Unstick over crater edge without spinning camera
+                local stepPos = (dist <= maxStep) and wp or (flatCur + delta.Unit * math.min(maxStep, 8))
+                placeAtGround(stepPos, wp + travelDir * 4, false)
+                moveStuckAt = now
+            end
+            if dist <= 2.6 then
                 currentJob.wpIdx = currentJob.wpIdx + 1
+                moveStuckPos = nil
             end
         else
             local nextFoot = (dist <= maxStep or dist < 0.2) and wp or (flatCur + delta.Unit * maxStep)
@@ -3846,9 +3948,12 @@ local function createPlayerEsp(Compat, State, Scanner)
         if State.cfg.speed_enabled then
             return State.cfg.walk_speed or 44
         end
+        if State.cfg.auto_sweep or State.cfg.auto_100_moon then
+            return math.max(State.cfg.sweep_speed_val or 65, math.min(State.cfg.glide_speed or 115, 125))
+        end
         if State.cfg.sweep_speed_boost then
             local holdingTool = Scanner.getEquippedTool() ~= nil
-            if holdingTool or State.cfg.auto_sweep or State.cfg.auto_100_moon then
+            if holdingTool then
                 return State.cfg.sweep_speed_val or 65
             end
         end

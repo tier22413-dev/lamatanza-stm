@@ -90,6 +90,8 @@ api.Shop.rollClassOnce()
 check("Class Roll remote fired", world.remRoll._calls == 1)
 
 -- 8. Verify Player Movement, Tool Sweep Speed Lock, DrawingImmediate ESP, Anti-AFK, UI Toggle Key
+api.State.cfg.auto_sweep = false
+api.State.cfg.auto_100_moon = false
 api.State.cfg.speed_enabled = false
 api.State.cfg.sweep_speed_boost = true
 api.State.cfg.sweep_speed_val = 65

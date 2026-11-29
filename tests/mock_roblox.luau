@@ -349,12 +349,14 @@ function Mock.install(opts)
     local Players = makeInstance("Folder", "Players")
     local RunService = makeInstance("Folder", "RunService")
     RunService.Heartbeat = Signal.new()
+    RunService.RenderStepped = Signal.new()
 
     local UIS = makeInstance("Folder", "UserInputService")
     UIS.InputBegan = Signal.new()
     UIS.InputChanged = Signal.new()
     UIS.InputEnded = Signal.new()
     function UIS:IsKeyDown() return false end
+    function UIS:IsMouseButtonPressed() return false end
     function UIS:GetMouseLocation() return Vector2Class.new(400, 300) end
 
     local TweenService = makeInstance("Folder", "TweenService")
