@@ -1,7 +1,5 @@
 --!nonstrict
--- probe.lua - Targeted Sweep The Moon (PlaceId 104013333584382) Decompiler & API Probe
--- Extracts exact call signatures for DustRemotes, EmptyOut_Set, TakeDust_Take, UI_ScreenAction, MoonStats_Read, ShardDrops
-
+-- probe.lua - Instant Zero-Yield Sweep The Moon Inspector (NO InvokeServer hangs!)
 local Players = game:GetService("Players")
 local Workspace = game:GetService("Workspace")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -12,105 +10,116 @@ local function add(s)
     table.insert(out, tostring(s))
 end
 
-local function dumpVal(v, depth)
-    depth = depth or 0
-    if depth > 2 then return tostring(v) end
-    if type(v) == "table" then
-        local parts = {}
-        local n = 0
-        for k, val in pairs(v) do
-            n = n + 1
-            if n > 12 then table.insert(parts, "...") break end
-            table.insert(parts, tostring(k) .. "=" .. dumpVal(val, depth + 1))
+local function showBanner(msg)
+    pcall(function()
+        local sg = Instance.new("ScreenGui")
+        sg.Name = "LMProbeBanner"
+        sg.DisplayOrder = 999999
+        sg.ResetOnSpawn = false
+        local okH, h = pcall(function() return gethui and gethui() end)
+        if okH and h then
+            sg.Parent = h
+        else
+            sg.Parent = lp:FindFirstChildOfClass("PlayerGui")
         end
-        return "{" .. table.concat(parts, ", ") .. "}"
-    end
-    return tostring(v)
+        local f = Instance.new("Frame")
+        f.Size = UDim2.fromOffset(480, 34)
+        f.Position = UDim2.new(0.5, -240, 0, 18)
+        f.BackgroundColor3 = Color3.fromRGB(20, 20, 20)
+        f.BorderSizePixel = 1
+        f.BorderColor3 = Color3.fromRGB(123, 194, 21)
+        f.Parent = sg
+        local lbl = Instance.new("TextLabel")
+        lbl.Size = UDim2.new(1, -16, 1, 0)
+        lbl.Position = UDim2.fromOffset(8, 0)
+        lbl.BackgroundTransparency = 1
+        lbl.Font = Enum.Font.Code
+        lbl.TextSize = 13
+        lbl.TextColor3 = Color3.fromRGB(123, 194, 21)
+        lbl.Text = msg
+        lbl.Parent = f
+        task.delay(6, function() pcall(function() sg:Destroy() end) end)
+    end)
 end
 
-add("=== SWEEP THE MOON TARGETED PROBE ===")
+local function attrsStr(inst)
+    local ok, attrs = pcall(function() return inst:GetAttributes() end)
+    if not ok or type(attrs) ~= "table" then return "{}" end
+    local parts = {}
+    for k, v in pairs(attrs) do
+        table.insert(parts, tostring(k) .. "=" .. tostring(v))
+    end
+    return "{" .. table.concat(parts, ", ") .. "}"
+end
+
+add("=== SWEEP THE MOON FAST PROBE (ZERO-YIELD) ===")
 add("PlaceId=" .. tostring(game.PlaceId))
 
--- 1) Read-only MoonStats_Read & DustRemotes.Snapshot sample
-local remotes = ReplicatedStorage:FindFirstChild("Remotes")
-if remotes then
-    local ms = remotes:FindFirstChild("MoonStats_Read")
-    if ms and ms:IsA("RemoteFunction") then
-        local ok, res = pcall(function() return ms:InvokeServer() end)
-        add("MoonStats_Read() -> ok=" .. tostring(ok) .. " res=" .. dumpVal(res, 0))
+-- 1) Vehicles physics & seat structure
+local veh = Workspace:FindFirstChild("Vehicles")
+if veh then
+    local ch = veh:GetChildren()
+    add("\n-- Workspace.Vehicles (" .. tostring(#ch) .. ") --")
+    for i = 1, math.min(#ch, 5) do
+        local vm = ch[i]
+        local items = {}
+        for _, d in ipairs(vm:GetDescendants()) do
+            if d:IsA("Seat") or d:IsA("VehicleSeat") or d:IsA("LinearVelocity") or d:IsA("BodyVelocity")
+                or d:IsA("HingeConstraint") or d:IsA("VectorForce") or d:IsA("AlignOrientation") or d:IsA("AlignPosition") then
+                table.insert(items, d.Name .. "<" .. d.ClassName .. ">" .. attrsStr(d))
+            end
+        end
+        add("  " .. vm.Name .. " <" .. vm.ClassName .. "> attrs=" .. attrsStr(vm) .. " drives=[" .. table.concat(items, "; ") .. "]")
     end
 end
 
-local dustRem = ReplicatedStorage:FindFirstChild("DustRemotes")
-if dustRem then
-    local snap = dustRem:FindFirstChild("Snapshot")
-    if snap and snap:IsA("RemoteFunction") then
-        local ok, res = pcall(function() return snap:InvokeServer() end)
-        add("DustRemotes.Snapshot() -> ok=" .. tostring(ok) .. " type=" .. type(res) .. " sample=" .. dumpVal(res, 0))
-    end
+-- 2) Current seated vehicle (if sitting right now)
+local char = lp and lp.Character
+local hum = char and char:FindFirstChildOfClass("Humanoid")
+if hum and hum.SeatPart then
+    local sp = hum.SeatPart
+    add("\n-- CURRENT SEAT: " .. sp:GetFullName() .. " <" .. sp.ClassName .. "> attrs=" .. attrsStr(sp))
 end
 
--- 2) Inspect DustClient, ShardDrops, CentralBuilding intake/bays, LocalPlayer attrs
-local function sampleFolder(name)
-    local f = Workspace:FindFirstChild(name)
-    if not f then return end
-    local ch = f:GetChildren()
-    add(string.format("\n-- Workspace.%s (%d children) --", name, #ch))
-    for i = 1, math.min(#ch, 6) do
+-- 3) DustClient sample
+local dc = Workspace:FindFirstChild("DustClient")
+if dc then
+    local ch = dc:GetChildren()
+    add("\n-- Workspace.DustClient (" .. tostring(#ch) .. ") --")
+    for i = 1, math.min(#ch, 5) do
         local c = ch[i]
-        local okA, attrs = pcall(function() return c:GetAttributes() end)
-        add(string.format("  %s <%s> attrs=%s", c.Name, c.ClassName, okA and dumpVal(attrs, 1) or "{}"))
+        local info = c:IsA("BasePart") and string.format(" Size=(%.1f,%.1f,%.1f) Pos=(%.1f,%.1f,%.1f) Trans=%.2f",
+            c.Size.X, c.Size.Y, c.Size.Z, c.Position.X, c.Position.Y, c.Position.Z, c.Transparency) or ""
+        add("  " .. c.Name .. " <" .. c.ClassName .. ">" .. info .. " attrs=" .. attrsStr(c) .. " kids=" .. tostring(#c:GetChildren()))
     end
 end
 
-sampleFolder("DustClient")
-sampleFolder("ShardDrops")
-sampleFolder("BasketHeaps")
-sampleFolder("RobotsLocal")
-sampleFolder("ToolShelf")
-sampleFolder("Vehicles")
-
+-- 4) LocalPlayer attributes
 if lp then
-    local okA, attrs = pcall(function() return lp:GetAttributes() end)
-    add("\n-- LocalPlayer Attrs -- " .. (okA and dumpVal(attrs, 1) or "{}"))
+    add("\n-- LocalPlayer Attrs -- " .. attrsStr(lp))
 end
 
--- 3) Search & decompile ONLY the client scripts that reference our key remotes & vehicles
-local keywords = {
-    "DustRemotes",
-    "Strokes",
-    "Stroke",
-    "VehicleStroke",
-    "EmptyOut_Set",
-    "TakeDust_Take",
-    "UI_ScreenAction",
-    "UI_OpenScreen",
-    "ShardDrops",
-    "Vehicles",
-    "MaxSpeed",
-}
-
+-- 5) Fast bytecode pre-filtered decompile of ONLY scripts touching DustRemotes / Vehicles / EmptyOut / UI_ScreenAction
+local keywords = { "DustRemotes", "VehicleStroke", "EmptyOut_Set", "UI_ScreenAction", "TakeDust_Take", "Vehicles" }
 if type(decompile) == "function" then
-    add("\n-- DECOMPILED REMOTE CALL SITES --")
     local scripts = {}
     if type(getscripts) == "function" then
         local okS, res = pcall(getscripts)
         if okS and type(res) == "table" then scripts = res end
     end
+    add("\n-- DECOMPILE (scripts scanned=" .. tostring(#scripts) .. ") --")
     local matched = 0
     for _, s in ipairs(scripts) do
-        if matched >= 12 then break end
+        if matched >= 8 then break end
         if typeof(s) == "Instance" and (s:IsA("LocalScript") or s:IsA("ModuleScript")) then
             local full = ""
             pcall(function() full = s:GetFullName() end)
-            local lfull = string.lower(full)
-            -- Skip Roblox core/chat/camera scripts
-            if not string.find(lfull, "playermodule") and not string.find(lfull, "chat") and not string.find(lfull, "rbx") then
-                -- Fast bytecode pre-filter (<0.1ms) so we ONLY decompile scripts that actually touch our remotes!
+            local lf = string.lower(full)
+            if not string.find(lf, "playermodule") and not string.find(lf, "chat") and not string.find(lf, "rbx") then
                 local hitKw = nil
                 if type(getscriptbytecode) == "function" then
-                    local okBc, bc = pcall(getscriptbytecode, s)
-                    if okBc and type(bc) == "string" then
+                    local okB, bc = pcall(getscriptbytecode, s)
+                    if okB and type(bc) == "string" then
                         for _, kw in ipairs(keywords) do
                             if string.find(bc, kw, 1, true) then
                                 hitKw = kw
@@ -118,45 +127,24 @@ if type(decompile) == "function" then
                             end
                         end
                     end
-                else
-                    hitKw = "scan"
                 end
                 if hitKw then
                     local okD, src = pcall(decompile, s)
                     if okD and type(src) == "string" and #src > 0 then
-                        if hitKw == "scan" then
-                            hitKw = nil
-                            for _, kw in ipairs(keywords) do
-                                if string.find(src, kw, 1, true) then
-                                    hitKw = kw
-                                    break
-                                end
-                            end
-                        end
-                        if hitKw then
-                            matched = matched + 1
-                            add("\n=== SCRIPT [" .. hitKw .. "]: " .. full .. " ===")
-                            local lines = string.split(src, "\n")
-                            local printed = 0
-                            for idx, line in ipairs(lines) do
-                                if printed >= 75 then break end
-                                local keep = string.find(line, "FireServer", 1, true)
-                                    or string.find(line, "InvokeServer", 1, true)
-                                    or string.find(line, "DustRemotes", 1, true)
-                                    or string.find(line, "EmptyOut", 1, true)
-                                    or string.find(line, "TakeDust", 1, true)
-                                    or string.find(line, "UI_Screen", 1, true)
-                                    or string.find(line, "Shard", 1, true)
-                                    or string.find(line, "Stroke", 1, true)
-                                    or string.find(line, "Canister", 1, true)
-                                if keep then
-                                    local sIdx = math.max(1, idx - 2)
-                                    local eIdx = math.min(#lines, idx + 3)
-                                    for k = sIdx, eIdx do
-                                        add(string.format("L%d: %s", k, lines[k]))
-                                        printed = printed + 1
-                                    end
-                                    add("---")
+                        matched = matched + 1
+                        add("\n=== [" .. hitKw .. "] " .. full .. " ===")
+                        local slines = string.split(src, "\n")
+                        local printed = 0
+                        for idx, ln in ipairs(slines) do
+                            if printed >= 45 then break end
+                            if string.find(ln, "FireServer", 1, true) or string.find(ln, "InvokeServer", 1, true)
+                                or string.find(ln, "DustRemotes", 1, true) or string.find(ln, "EmptyOut", 1, true)
+                                or string.find(ln, "UI_Screen", 1, true) or string.find(ln, "MaxSpeed", 1, true)
+                                or string.find(ln, "Throttle", 1, true) or string.find(ln, "LinearVelocity", 1, true)
+                                or string.find(ln, "Vehicle", 1, true) or string.find(ln, "Stroke", 1, true) then
+                                for k = math.max(1, idx - 1), math.min(#slines, idx + 2) do
+                                    add(string.format("L%d: %s", k, slines[k]))
+                                    printed = printed + 1
                                 end
                             end
                         end
@@ -165,16 +153,19 @@ if type(decompile) == "function" then
             end
         end
     end
-    add("Matched scripts: " .. tostring(matched))
+    add("Matched=" .. tostring(matched))
 else
-    add("decompile() not available on this executor")
+    add("decompile() unavailable")
 end
 
 local report = table.concat(out, "\n")
 if type(writefile) == "function" then
     pcall(writefile, "lamatanza_stm_probe.txt", report)
 end
+local okClip = false
 if type(setclipboard) == "function" then
-    pcall(setclipboard, report)
+    okClip = pcall(setclipboard, report)
 end
-print("[LA MATANZA PROBE] Done (" .. tostring(#report) .. " bytes) -> Copied to clipboard & saved to lamatanza_stm_probe.txt")
+local msg = string.format("LA MATANZA PROBE OK (%d bytes) | %s", #report, okClip and "COPIADO -> Ctrl+V!" or "Ver lamatanza_stm_probe.txt")
+print(msg)
+showBanner(msg)
