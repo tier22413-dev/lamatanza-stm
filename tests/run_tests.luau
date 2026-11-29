@@ -177,6 +177,46 @@ check("Scanner discovers CentralBuilding Attachment Prompts",
     api.Scanner.upgradeComputer ~= nil and api.Scanner.upgradeComputer.prompt == mockUp and api.Scanner.toolRack ~= nil and api.Scanner.toolRack.prompt == mockTr)
 mockCb:Destroy()
 
+-- 11. Verify auto_upgrade / auto_buy_brushes / auto_buy_vehicles off-switch respected vs manual
+local prevUp, prevBr, prevVeh = api.State.cfg.auto_upgrade, api.State.cfg.auto_buy_brushes, api.State.cfg.auto_buy_vehicles
+local prevCash = world.cashVal.Value
+api.State.cfg.auto_upgrade = false
+api.State.cfg.auto_buy_brushes = false
+api.State.cfg.auto_buy_vehicles = false
+api.State.cfg.cash_reserve = 0
+world.cashVal.Value = 5000
+api.Scanner.refreshStats(true)
+local autoOffBought = api.Shop.buyUpgradesStep(false)
+check("Shop.buyUpgradesStep(false) buys nothing when all auto toggles are off", autoOffBought == 0)
+local manualBought = api.Shop.buyUpgradesStep(true)
+api.State.cfg.auto_upgrade = prevUp
+api.State.cfg.auto_buy_brushes = prevBr
+api.State.cfg.auto_buy_vehicles = prevVeh
+world.cashVal.Value = prevCash
+check("Shop.buyUpgradesStep(true) still runs manually", manualBought ~= nil and manualBought >= 1)
+
+-- 12. Verify Infinite Canister detection & KG sell threshold
+api.Farm.resetVisited()
+world.lp:SetAttribute("CanisterInfinite", true)
+world.lp:SetAttribute("CanisterKg", 150)
+world.lp:SetAttribute("CanisterMaxKg", 0)
+api.Scanner.refreshStats(true)
+check("Scanner detects CanisterInfinite and preserves canisterCur", api.State.stats.isInfiniteBag == true and api.State.stats.canisterCur == 150)
+api.State.cfg.deposit_kg = 100
+local shouldSellLow = api.Farm.shouldTriggerDeposit()
+api.State.cfg.deposit_kg = 200
+local shouldSellHigh = api.Farm.shouldTriggerDeposit()
+check("Infinite Bag KG threshold triggers deposit at >= deposit_kg", shouldSellLow == true and shouldSellHigh == false)
+world.lp:SetAttribute("CanisterInfinite", nil)
+world.lp:SetAttribute("CanisterKg", nil)
+world.lp:SetAttribute("CanisterMaxKg", nil)
+api.Scanner.refreshStats(true)
+
+-- 13. Verify Vehicle AutoFarm steering signs (Right = +steer -> D, Left = -steer -> A)
+local thrR, strR = api.Farm.computeVehicleSteer(world.env.Vector3.new(0, 0, 0), world.env.Vector3.new(0, 0, -1), world.env.Vector3.new(20, 0, -20))
+local thrL, strL = api.Farm.computeVehicleSteer(world.env.Vector3.new(0, 0, 0), world.env.Vector3.new(0, 0, -1), world.env.Vector3.new(-20, 0, -20))
+check("Vehicle steer sign matches Roblox A(-)/D(+)", thrR > 0 and strR > 0.12 and thrL > 0 and strL < -0.12)
+
 world.paintSig:Fire()
 check("DrawingImmediate ESP painted markers", world.getPaintDraws() > 0, "draws=" .. world.getPaintDraws())
 world.lp.Idled:Fire()

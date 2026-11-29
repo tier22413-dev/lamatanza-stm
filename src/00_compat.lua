@@ -404,6 +404,8 @@ function M.defaultConfig()
         -- Auto Sell / Deposit & Docks
         auto_deposit      = true,
         deposit_pct       = 92,              -- empty canister when >= X%
+        deposit_by_kg     = false,           -- trigger sell by exact KG (auto-used for Infinite Canister pass!)
+        deposit_kg        = 100,             -- sell threshold in KG for Infinite Bag / manual KG mode
         deposit_hold_ms   = 2400,            -- max wait ms while canister drains at IntakePad
         return_after_sell = true,
         auto_empty_docks  = false,
@@ -615,6 +617,7 @@ function M.createState()
             depositsCount = 0,
             upgradesCount = 0,
             docksCount = 0,
+            isInfiniteBag = false,
             fps = 60,
             actionStatus = "Idle — ready",
         },

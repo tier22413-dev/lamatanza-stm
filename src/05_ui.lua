@@ -445,6 +445,8 @@ local function createUI(Compat, State, Actions)
         local gDep = makeGroupbox(right, "Auto Deposit & Docks", 1)
         addToggle(gDep, "Auto Deposit When Full", "auto_deposit")
         addSlider(gDep, "Deposit Threshold", "deposit_pct", 25, 100, 5, "%")
+        addToggle(gDep, "Sell by Exact KG (Inf Bag)", "deposit_by_kg")
+        addSlider(gDep, "Sell Threshold (KG)", "deposit_kg", 10, 2000, 10, " kg")
         addSlider(gDep, "Max Drain Wait @ IntakePad", "deposit_hold_ms", 300, 5000, 100, " ms")
         addToggle(gDep, "Return to Last Tile After Sell", "return_after_sell")
         addButton(gDep, "Deposit Canister Now", true, function() Actions.forceDepositNow() end)
@@ -462,6 +464,9 @@ local function createUI(Compat, State, Actions)
             return string.format("Dirty Tiles: %d | Session: %d", State.stats.dirtyCount, State.stats.cleanedSession)
         end, false)
         addLiveLabel(gLive, function()
+            if State.stats.isInfiniteBag or State.cfg.deposit_by_kg then
+                return string.format("Bag: %.1f kg (Sell @ %.0f kg)", State.stats.canisterCur, State.cfg.deposit_kg or 100)
+            end
             return string.format("Canister: %.0f / %.0f (%.0f%%)", State.stats.canisterCur, State.stats.canisterMax, State.stats.canisterPct)
         end, false)
         addLiveLabel(gLive, function()
@@ -713,10 +718,13 @@ local function createUI(Compat, State, Actions)
         table.insert(ui.dynamicLabels, {
             label = wmText,
             getter = function()
-                return string.format("LA MATANZA  |  dev h4h4hh4h4hh4  |  %d fps  |  %.1f/m  |  Can %.0f%%  |  %s",
+                local canTxt = (State.stats.isInfiniteBag or State.cfg.deposit_by_kg)
+                    and string.format("%.0fkg", State.stats.canisterCur)
+                    or string.format("%.0f%%", State.stats.canisterPct)
+                return string.format("LA MATANZA  |  dev h4h4hh4h4hh4  |  %d fps  |  %.1f/m  |  Can %s  |  %s",
                     math.floor(State.stats.fps + 0.5),
                     State.stats.tilesPerMin,
-                    State.stats.canisterPct,
+                    canTxt,
                     State.stats.actionStatus)
             end,
         })

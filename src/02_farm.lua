@@ -6,7 +6,7 @@ local function createFarm(Compat, State, Scanner)
     local F = {}
 
     local lastDockScan = 0
-    local lastDepositAt = 0
+    local lastDepositAt = -99
     local lastMoonPoll = 0
     local lastStepClock = 0
     local lastSweepRemotePulse = 0
@@ -26,6 +26,7 @@ local function createFarm(Compat, State, Scanner)
     local vehStuckAnchorAt = 0
     local vehReverseUntil = 0
     local exploreRingIdx = 0
+    local visitedBackdrop = {} -- [BasePart] = expireClock
 
     -- Spatial memory & active serpentine / sector pass state
     local visitedTiles = {} -- [tileKey or sectorKey] = expireClock
@@ -76,7 +77,7 @@ local function createFarm(Compat, State, Scanner)
         end
         local uDir = flatTo.Unit
         local uFwd = fLook.Unit
-        -- Right-handed yaw error: cross.Y = fwd.Z * target.X - fwd.X * target.Z (positive = steer left / A, negative = steer right / D; Roblox LookVector uses -Z forward)
+        -- Cross product XZ gives signed yaw error where positive = target is to the right (D / +steer), negative = left (A / -steer)
         local crossY = uFwd.X * uDir.Z - uFwd.Z * uDir.X
         local dot = math.clamp(uFwd.X * uDir.X + uFwd.Z * uDir.Z, -1, 1)
         local angle = math.atan2(crossY, dot)
@@ -85,12 +86,31 @@ local function createFarm(Compat, State, Scanner)
         return throttle, steer, dist
     end
 
+    local function isInsideBuildingCore(x, z)
+        return x >= 978 and x <= 1148 and z >= 972 and z <= 1084
+    end
+
     function F.resetVisited()
         table.clear(visitedTiles)
+        table.clear(visitedBackdrop)
         currentJob = nil
         resumeJob = nil
         activeQuad = nil
         exploreRingIdx = 0
+        lastDepositAt = -99
+    end
+
+    function F.shouldTriggerDeposit()
+        if not (State.cfg.auto_deposit or State.cfg.auto_100_moon) then return false end
+        if (os.clock() - lastDepositAt) < 1.5 then return false end
+        local lp = Compat.service("Players") and Compat.service("Players").LocalPlayer
+        if lp and lp:GetAttribute("SellOnSweep") == true and not State.cfg.deposit_by_kg then
+            return false
+        end
+        if State.stats.isInfiniteBag or State.cfg.deposit_by_kg then
+            return State.stats.canisterCur >= (State.cfg.deposit_kg or 100)
+        end
+        return State.stats.canisterPct >= (State.cfg.deposit_pct or 92)
     end
 
     local function ensureFreshDust(force)
@@ -115,17 +135,17 @@ local function createFarm(Compat, State, Scanner)
         local cMaxX = (gx + 1) * SECTOR_SIZE
         local cMinZ = gz * SECTOR_SIZE
         local cMaxZ = (gz + 1) * SECTOR_SIZE
-        local minX = math.clamp((bMinX or (cMinX + 1.2)) - 0.5, cMinX + 0.8, cMaxX - 1.5)
-        local maxX = math.clamp((bMaxX or (cMaxX - 1.2)) + 0.5, cMinX + 1.5, cMaxX - 0.8)
-        local minZ = math.clamp((bMinZ or (cMinZ + 1.2)) - 0.5, cMinZ + 0.8, cMaxZ - 1.5)
-        local maxZ = math.clamp((bMaxZ or (cMaxZ - 1.2)) + 0.5, cMinZ + 1.5, cMaxZ - 0.8)
-        if maxX < minX + 1 then minX, maxX = cMinX + 1.2, cMaxX - 1.2 end
-        if maxZ < minZ + 1 then minZ, maxZ = cMinZ + 1.2, cMaxZ - 1.2 end
+        -- Lead in/out slightly so the broom head (+3.2 studs ahead) covers the entire dirty box from edge to edge!
+        local minX = math.clamp((bMinX or (cMinX + 1.0)) - 1.5, cMinX, cMaxX - 1.0)
+        local maxX = math.clamp((bMaxX or (cMaxX - 1.0)) + 1.5, cMinX + 1.0, cMaxX)
+        local minZ = math.clamp((bMinZ or (cMinZ + 1.0)) - 1.5, cMinZ, cMaxZ - 1.0)
+        local maxZ = math.clamp((bMaxZ or (cMaxZ - 1.0)) + 1.5, cMinZ + 1.0, cMaxZ)
+        if maxX < minX + 1 then minX, maxX = cMinX + 0.8, cMaxX - 0.8 end
+        if maxZ < minZ + 1 then minZ, maxZ = cMinZ + 0.8, cMaxZ - 0.8 end
 
         local lp = Compat.service("Players") and Compat.service("Players").LocalPlayer
         local broomW = lp and tonumber(lp:GetAttribute("BroomWidth")) or 1.4
-        -- Scale lane spacing directly to current Brush Width (T-Bar 5.7 -> 2-3 fast lanes, Broom 2.6 -> 4, Toothbrush 0.3 -> max 6)
-        local laneW = math.clamp(broomW * 0.85, 1.4, 4.8)
+        local laneW = math.clamp(broomW * 0.85, 1.3, 4.6)
 
         local waypoints = {}
         local spanX = maxX - minX
@@ -180,7 +200,7 @@ local function createFarm(Compat, State, Scanner)
                 local nm = inst.Name
                 if (nm == "DustWedge" or nm == "DustRect") and inst.Transparency < 0.95 then
                     local p = inst.Position
-                    if p.Y > -500 and p.X >= minX - 0.5 and p.X <= maxX + 0.5 and p.Z >= minZ - 0.5 and p.Z <= maxZ + 0.5 then
+                    if p.Y > -500 and not isInsideBuildingCore(p.X, p.Z) and p.X >= minX - 0.5 and p.X <= maxX + 0.5 and p.Z >= minZ - 0.5 and p.Z <= maxZ + 0.5 then
                         local sz = inst.Size
                         local isWedge = inst:IsA("WedgePart")
                         local sx: number = tonumber(isWedge and sz.Z or sz.X) or 0
@@ -205,7 +225,7 @@ local function createFarm(Compat, State, Scanner)
         for _, t in ipairs(Scanner.tiles) do
             if t.part and t.part.Parent then
                 local lp = t.part.Position
-                if lp.Y > -500 and t.part.Transparency < 0.95 then
+                if lp.Y > -500 and t.part.Transparency < 0.95 and not isInsideBuildingCore(lp.X, lp.Z) then
                     local gx = math.floor(lp.X / SECTOR_SIZE)
                     local gz = math.floor(lp.Z / SECTOR_SIZE)
                     local sKey = string.format("S_%d_%d", gx, gz)
@@ -249,12 +269,43 @@ local function createFarm(Compat, State, Scanner)
         return F.buildSectorJob(best.gx, best.gz, best.sumY / math.max(1, best.count), best.bMinX, best.bMaxX, best.bMinZ, best.bMaxZ)
     end
 
-    local EXPLORE_OFFSETS = {
-        Vector3.new(260, 0, 0), Vector3.new(0, 0, 260), Vector3.new(-260, 0, 0), Vector3.new(0, 0, -260),
-        Vector3.new(360, 0, 360), Vector3.new(-360, 0, 360), Vector3.new(-360, 0, -360), Vector3.new(360, 0, -360),
-        Vector3.new(580, 0, 120), Vector3.new(120, 0, 580), Vector3.new(-580, 0, -120), Vector3.new(-120, 0, -580),
-        Vector3.new(800, 0, -400), Vector3.new(-800, 0, 400), Vector3.new(750, 0, 750), Vector3.new(-750, 0, -750),
-    }
+    -- Coarse 2048x2048 Moon fallback grid (when DustBackdrop & local DustClient are temporarily exhausted)
+    local EXPLORE_GRID = {}
+    for gx = 240, 1840, 320 do
+        for gz = 240, 1840, 320 do
+            if not isInsideBuildingCore(gx, gz) then
+                table.insert(EXPLORE_GRID, Vector3.new(gx, 8, gz))
+            end
+        end
+    end
+
+    local function findNextDustBackdropPos(originPos)
+        local now = os.clock()
+        local ws = Compat.service("Workspace")
+        local bd = ws and ws:FindFirstChild("DustBackdrop")
+        if not bd then return nil, nil end
+        local bestPart, bestDist = nil, math.huge
+        for _, inst in ipairs(bd:GetChildren()) do
+            if inst:IsA("BasePart") and inst.Transparency < 0.95 then
+                local p = inst.Position
+                if p.Y > -500 and not isInsideBuildingCore(p.X, p.Z) then
+                    local exp = visitedBackdrop[inst]
+                    if not exp or exp <= now then
+                        local d = (p - originPos).Magnitude
+                        if d > 40 and d < bestDist then
+                            bestDist = d
+                            bestPart = inst
+                        end
+                    end
+                end
+            end
+        end
+        if bestPart then
+            visitedBackdrop[bestPart] = now + 240
+            return bestPart.Position, bestPart
+        end
+        return nil, nil
+    end
 
     function F.getActiveWaypoint()
         if currentJob and currentJob.waypoints then
@@ -299,7 +350,7 @@ local function createFarm(Compat, State, Scanner)
         local cam = ws and ws.CurrentCamera
         if not cam or not CFrame.lookAt then return end
         local aimMode = lp and lp:GetAttribute("AimMode")
-        -- Lock pitch steadily downward (~38 deg, 5.2 studs ahead on the ground) on RenderStepped so AimOk == true ALWAYS!
+        -- Lock pitch smoothly downward (~52 deg, 3.2 studs ahead on ground) so AimOk == true and head aligns tightly with sweep!
         if aimMode == "look" or aimMode == nil then
             local _, hrp = Scanner.getRootPart()
             if hrp then
@@ -311,7 +362,7 @@ local function createFarm(Compat, State, Scanner)
                 else
                     flatFwd = Vector3.new(0, 0, -1)
                 end
-                local targetGround = Vector3.new(hrp.Position.X + flatFwd.X * 5.2, (groundY or hrp.Position.Y - 3) - 0.15, hrp.Position.Z + flatFwd.Z * 5.2)
+                local targetGround = Vector3.new(hrp.Position.X + flatFwd.X * 3.2, (groundY or hrp.Position.Y - 3) - 0.25, hrp.Position.Z + flatFwd.Z * 3.2)
                 pcall(function()
                     cam.CFrame = CFrame.lookAt(headOrigin, targetGround)
                 end)
@@ -380,7 +431,10 @@ local function createFarm(Compat, State, Scanner)
         if rs and rs.RenderStepped then
             renderConn = rs.RenderStepped:Connect(function()
                 if not State.running then
-                    if renderConn then pcall(function() renderConn:Disconnect() end) renderConn = nil end
+                    if renderConn then
+                        pcall(function() renderConn:Disconnect() end)
+                        renderConn = nil
+                    end
                     return
                 end
                 if activeSweepDesired and not State.shopBusy and not Scanner.getCurrentVehicleSeat() then
@@ -917,10 +971,8 @@ local function createFarm(Compat, State, Scanner)
             end
             local vehModel = activeSeat.Parent
             local root = (vehModel and vehModel:IsA("Model") and vehModel.PrimaryPart) or activeSeat
-            local needUnload = (State.cfg.auto_deposit or master) and (
-                (vehModel and vehModel:GetAttribute("VehicleFull") == true)
-                or State.stats.canisterPct >= (State.cfg.deposit_pct or 92)
-            )
+            local needUnload = (vehModel and vehModel:GetAttribute("VehicleFull") == true and not State.stats.isInfiniteBag)
+                or F.shouldTriggerDeposit()
             local bayNum = vehModel and tonumber(vehModel:GetAttribute("Bay")) or nil
 
             if needUnload then
@@ -930,14 +982,15 @@ local function createFarm(Compat, State, Scanner)
                 end
                 if zone and zone.Parent then
                     local throttle, steer, dist = F.computeVehicleSteer(root.Position, root.CFrame.LookVector, zone.Position)
-                    if dist <= 10 then
+                    if dist <= 8 then
                         F.releaseDriveKeys()
-                        Compat.setStatus(State, string.format("[CAR] Unloading Bay%s (%.0f%%)...", tostring(bayNum or ""), State.stats.canisterPct))
+                        Compat.setStatus(State, string.format("[CAR] Unloading Bay%s (%.0f kg)...", tostring(bayNum or ""), State.stats.canisterCur))
                     else
                         setDriveKey("W", throttle > 0)
                         setDriveKey("S", throttle < 0)
-                        setDriveKey("A", steer > 0.14)
-                        setDriveKey("D", steer < -0.14)
+                        -- Roblox VehicleSeat: D = +steer (Right), A = -steer (Left)
+                        setDriveKey("D", steer > 0.12)
+                        setDriveKey("A", steer < -0.12)
                         Compat.setStatus(State, string.format("[CAR] Driving -> Bay%s Unload (%.0fst)", tostring(bayNum or ""), dist))
                     end
                 else
@@ -947,45 +1000,54 @@ local function createFarm(Compat, State, Scanner)
                 return
             end
 
-            -- Auto-drive toward nearest active DustWedge/DustRect target
+            -- Auto-drive toward nearest active DustWedge/DustRect target (fresh rescan + DustBackdrop explore!)
+            ensureFreshDust(false)
             local targetTile = pickNextTile()
             if not targetTile then
-                Scanner.scanWorkspace(false)
+                ensureFreshDust(true)
                 targetTile = pickNextTile()
             end
-            if not targetTile then
-                F.releaseDriveKeys()
-                Compat.setStatus(State, "[CAR] Scanning active dust...")
-                return
+            local driveTargetPos = targetTile and targetTile.pos or nil
+            if not driveTargetPos then
+                driveTargetPos = select(1, findNextDustBackdropPos(root.Position))
+            end
+            if not driveTargetPos then
+                exploreRingIdx = (exploreRingIdx % #EXPLORE_GRID) + 1
+                driveTargetPos = EXPLORE_GRID[exploreRingIdx]
             end
 
-            -- Check stuck recovery (if < 1.5 studs moved in 2.2s while driving)
+            -- Avoid driving straight through CentralBuilding walls when sweeping
+            if isInsideBuildingCore(driveTargetPos.X, driveTargetPos.Z) then
+                driveTargetPos = Vector3.new(driveTargetPos.X < 1060 and 955 or 1170, driveTargetPos.Y, driveTargetPos.Z)
+            end
+
+            -- Check stuck recovery (if < 1.8 studs moved in 2.2s while driving)
             if not vehStuckAnchorPos or (root.Position - vehStuckAnchorPos).Magnitude > 1.8 then
                 vehStuckAnchorPos = root.Position
                 vehStuckAnchorAt = now
             elseif (now - vehStuckAnchorAt) > 2.2 then
-                vehReverseUntil = now + 0.65
+                vehReverseUntil = now + 0.70
                 vehStuckAnchorAt = now
             end
 
             if now < vehReverseUntil then
                 setDriveKey("W", false)
                 setDriveKey("S", true)
-                setDriveKey("A", true)
-                setDriveKey("D", false)
+                setDriveKey("D", true)
+                setDriveKey("A", false)
                 Compat.setStatus(State, "[CAR] Reversing / unstuck...")
                 return
             end
 
-            local throttle, steer, dist = F.computeVehicleSteer(root.Position, root.CFrame.LookVector, targetTile.pos)
+            local throttle, steer, dist = F.computeVehicleSteer(root.Position, root.CFrame.LookVector, driveTargetPos)
             setDriveKey("W", throttle > 0)
             setDriveKey("S", throttle < 0)
-            setDriveKey("A", steer > 0.14)
-            setDriveKey("D", steer < -0.14)
-            Compat.setStatus(State, string.format("[CAR] Sweeping %s (%.0fst)", targetTile.quad, dist))
-            if dist <= 12 then
+            setDriveKey("D", steer > 0.12)
+            setDriveKey("A", steer < -0.12)
+            Compat.setStatus(State, string.format("[CAR] Sweeping %s (%.0fst)", targetTile and targetTile.quad or "Moon", dist))
+            if dist <= 12 and targetTile then
                 local k = targetTile.key or tostring(targetTile.part)
-                visitedTiles[k] = now + 10
+                visitedTiles[k] = now + 180
             end
             return
         else
@@ -1011,16 +1073,13 @@ local function createFarm(Compat, State, Scanner)
             end
         end
 
-        -- Deposit check -> Save exact half-finished sector/tile -> Sell @ IntakePad -> Sequential Upgrade -> Resume EXACT spot!
-        local shouldDeposit = (State.cfg.auto_deposit or master)
-            and State.stats.canisterPct >= (State.cfg.deposit_pct or 92)
-            and (os.clock() - lastDepositAt) >= 1.5
-        if shouldDeposit then
+        -- Deposit check -> Save exact half-finished sector/tile -> Sell @ IntakePad -> ONLY upgrade if auto_upgrade == true -> Resume EXACT spot!
+        if F.shouldTriggerDeposit() then
             if currentJob then
                 resumeJob = currentJob
             end
             F.forceDepositNow()
-            if (master or State.cfg.auto_upgrade) and Shop then
+            if State.cfg.auto_upgrade and Shop then
                 Compat.setStatus(State, "[FSM] Upgrading (Sequential)...")
                 pcall(Shop.buyUpgradesStep)
             end
@@ -1078,7 +1137,8 @@ local function createFarm(Compat, State, Scanner)
                             table.insert(currentJob.waypoints, lv + Vector3.new(1.5, 0, 0))
                         end
                     else
-                        visitedTiles[currentJob.sKey] = now + 35
+                        -- Mark completed (or unreachable 0-gain) sector for 5 minutes so we never run in circles!
+                        visitedTiles[currentJob.sKey] = now + 300
                         recordCleanedTile()
                         currentJob = nil
                     end
@@ -1087,7 +1147,7 @@ local function createFarm(Compat, State, Scanner)
                 if not currentJob.tile or isTileExplicitlyClean(currentJob.tile) or currentJob.wpIdx > #currentJob.waypoints then
                     if currentJob.tile then
                         local k = currentJob.tile.key or tostring(currentJob.tile.part)
-                        visitedTiles[k] = now + 15
+                        visitedTiles[k] = now + 60
                         recordCleanedTile()
                     end
                     currentJob = nil
@@ -1103,15 +1163,31 @@ local function createFarm(Compat, State, Scanner)
                     currentJob = pickNextSectorJob()
                 end
                 if not currentJob then
-                    -- Locally clean: roam to next ring on the 2048x2048 Moon so DustPartsRenderer streams fresh dust!
-                    exploreRingIdx = (exploreRingIdx % #EXPLORE_OFFSETS) + 1
-                    local targetRoam = Vector3.new(1040, 5, 1040) + EXPLORE_OFFSETS[exploreRingIdx]
+                    -- Local DustClient is clean! Jump straight to nearest dirty Workspace.DustBackdrop chunk or systematic Moon grid!
                     F.releaseHold()
-                    placeAtGround(targetRoam, Vector3.new(1040, 5, 1040), false)
-                    task.wait(0.25)
-                    ensureFreshDust(true)
-                    Compat.setStatus(State, string.format("[EXPLORE] Sector ring %d/%d", exploreRingIdx, #EXPLORE_OFFSETS))
-                    return
+                    local bdPos = select(1, findNextDustBackdropPos(hrp.Position))
+                    if not bdPos then
+                        exploreRingIdx = (exploreRingIdx % #EXPLORE_GRID) + 1
+                        bdPos = EXPLORE_GRID[exploreRingIdx]
+                        if exploreRingIdx == 1 and State.stats.cleanPct < 99.5 then
+                            -- Full moon pass wrapped cleanly — unlock older sector cooldowns ONLY after scanning whole grid
+                            table.clear(visitedTiles)
+                            table.clear(visitedBackdrop)
+                        end
+                    end
+                    placeAtGround(bdPos, Vector3.new(1040, 5, 1040), false)
+                    -- Wait up to 0.75s polling for DustPartsRenderer to stream detailed DustWedge/DustRect chunks!
+                    for _ = 1, 5 do
+                        task.wait(0.15)
+                        if not State.running then return end
+                        ensureFreshDust(true)
+                        currentJob = pickNextSectorJob()
+                        if currentJob then break end
+                    end
+                    if not currentJob then
+                        Compat.setStatus(State, string.format("[EXPLORE] Moving to Moon sector (%d)...", exploreRingIdx))
+                        return
+                    end
                 end
             else
                 local nextTile = pickNextTile()

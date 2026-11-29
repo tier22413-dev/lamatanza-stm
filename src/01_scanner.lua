@@ -334,30 +334,34 @@ local function createScanner(Compat, State)
             -- If seated in a Vehicle, read Vehicle's Kg / MaxKg (or LocalPlayer VehicleKg/VehicleMaxKg)
             local seat = S.getCurrentVehicleSeat()
             local vehModel = seat and seat.Parent
+            local infFoot = (lp:GetAttribute("CanisterInfinite") == true) or (lp:GetAttribute("PassOwned_INFINITE_CANISTER") == true)
+            local infVeh  = (lp:GetAttribute("VehicleInfinite") == true)
+            st.isInfiniteBag = seat and infVeh or infFoot
+
             if vehModel and vehModel:IsA("Model") and type(vehModel:GetAttribute("MaxKg")) == "number" then
                 local vKg = tonumber(vehModel:GetAttribute("Kg")) or tonumber(lp:GetAttribute("VehicleKg")) or 0
                 local vMax = tonumber(vehModel:GetAttribute("MaxKg")) or tonumber(lp:GetAttribute("VehicleMaxKg")) or 1
                 foundCanCur = vKg
-                foundCanMax = vMax
-                if vehModel:GetAttribute("VehicleFull") == true then
+                foundCanMax = infVeh and 0 or vMax
+                if not infVeh and vehModel:GetAttribute("VehicleFull") == true then
                     st.canisterPct = 100
                 end
             else
-                -- Prefer CanisterKg/CanisterMaxKg (matches HUD "0.00 / 100 kg") over scaled Tank/TankCapacity (51200)
+                -- Prefer CanisterKg/CanisterMaxKg (matches HUD "0.00 / 100 kg") over scaled Tank/TankCapacity
                 local canKg = lp:GetAttribute("CanisterKg")
                 local canMaxKg = lp:GetAttribute("CanisterMaxKg")
-                if type(canKg) == "number" and type(canMaxKg) == "number" and canMaxKg > 0 then
+                if type(canKg) == "number" then
                     foundCanCur = canKg
-                    foundCanMax = canMaxKg
+                    foundCanMax = infFoot and 0 or ((type(canMaxKg) == "number" and canMaxKg > 0) and canMaxKg or 0)
                 else
                     local tank = lp:GetAttribute("Tank")
                     local tankCap = lp:GetAttribute("TankCapacity")
                     if type(tank) == "number" and type(tankCap) == "number" and tankCap > 0 then
                         foundCanCur = tank
-                        foundCanMax = tankCap
+                        foundCanMax = infFoot and 0 or tankCap
                     end
                 end
-                if lp:GetAttribute("TankFull") == true then
+                if not infFoot and lp:GetAttribute("TankFull") == true then
                     st.canisterPct = 100
                 end
             end
@@ -392,8 +396,8 @@ local function createScanner(Compat, State)
             end
         end
 
-        -- Sanity guard: reject mismatched cur/max pairs (e.g. unrelated large IDs)
-        if foundCanCur ~= nil and foundCanMax ~= nil and foundCanCur > foundCanMax * 1.5 then
+        -- Sanity guard: reject mismatched cur/max pairs (skip when isInfiniteBag has foundCanMax == 0)
+        if foundCanCur ~= nil and foundCanMax ~= nil and foundCanMax > 0 and foundCanCur > foundCanMax * 1.5 then
             foundCanCur = nil
             foundCanMax = nil
         end
@@ -450,7 +454,10 @@ local function createScanner(Compat, State)
 
         if foundCanCur ~= nil then
             st.canisterCur = foundCanCur
-            if foundCanMax and foundCanMax > 0 then
+            if st.isInfiniteBag then
+                st.canisterMax = 0
+                st.canisterPct = 0
+            elseif foundCanMax and foundCanMax > 0 then
                 st.canisterMax = foundCanMax
                 st.canisterPct = math.clamp((foundCanCur / foundCanMax) * 100, 0, 100)
             elseif st.canisterMax > 0 then

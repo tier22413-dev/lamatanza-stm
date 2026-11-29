@@ -77,7 +77,7 @@ local function bootstrap(Modules)
         end,
         runUpgradePassNow = function()
             task.spawn(function()
-                local n = Shop.buyUpgradesStep()
+                local n = Shop.buyUpgradesStep(true)
                 if ui then ui.toast("Upgrades executed: " .. tostring(n), false) end
             end)
         end,
@@ -219,8 +219,8 @@ local function bootstrap(Modules)
     -- Upgrades & Class Roll Loop
     task.spawn(function()
         while State.running do
-            if State.cfg.auto_upgrade then
-                pcall(Shop.buyUpgradesStep)
+            if State.cfg.auto_upgrade or State.cfg.auto_buy_brushes or State.cfg.auto_buy_vehicles then
+                pcall(Shop.buyUpgradesStep, false)
             end
             if State.cfg.auto_roll_class then
                 pcall(Shop.rollClassOnce)

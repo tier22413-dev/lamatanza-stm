@@ -133,8 +133,8 @@ local function createShop(Compat, State, Scanner)
             end
         end
 
-        -- Sequential Vehicle progression (after early brush/canister are solid, or whenever enabled)
-        if (State.cfg.auto_buy_vehicles or State.cfg.auto_100_moon) and next(bays) ~= nil then
+        -- Sequential Vehicle progression (strictly obeys auto_buy_vehicles toggle!)
+        if State.cfg.auto_buy_vehicles and next(bays) ~= nil then
             local bestBay = nil
             for idx = 1, 4 do
                 local b = bays[idx]
@@ -439,8 +439,11 @@ local function createShop(Compat, State, Scanner)
         return false
     end
 
-    function Sh.buyUpgradesStep()
+    function Sh.buyUpgradesStep(isManual)
         if not State.running or State.shopBusy then return 0 end
+        if not isManual and not State.cfg.auto_upgrade and not State.cfg.auto_buy_brushes and not State.cfg.auto_buy_vehicles then
+            return 0
+        end
         State.shopBusy = true
         local okStep, boughtRes = pcall(function()
             Scanner.refreshStats(true)
@@ -474,15 +477,15 @@ local function createShop(Compat, State, Scanner)
                         for _, item in ipairs(plan) do
                             if bought >= 5 or not State.running then break end
                             if item.affordable then
-                                if item.screen == "toolShop" and State.cfg.auto_buy_brushes then
+                                if item.screen == "toolShop" and (isManual or State.cfg.auto_buy_brushes) then
                                     if Sh.buyNextBrushNow() then
                                         bought = bought + 1
                                     end
-                                elseif item.screen == "bay" and (State.cfg.auto_buy_vehicles or State.cfg.auto_100_moon) then
+                                elseif item.screen == "bay" and (isManual or State.cfg.auto_buy_vehicles) then
                                     if Sh.buyNextVehicleBayNow(item.bayIdx) then
                                         bought = bought + 1
                                     end
-                                elseif item.screen == "upgradeComputer" then
+                                elseif item.screen == "upgradeComputer" and (isManual or State.cfg.auto_upgrade) then
                                     if not Scanner.upgradeComputer or not Scanner.upgradeComputer.prompt then Scanner.scanWorkspace(false) end
                                     if stepToPartAndOpen(Scanner.upgradeComputer, "UpgradesViewOpen", "upgradeComputer", "UpgradesView") then
                                         triedComp = true
