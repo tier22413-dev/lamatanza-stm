@@ -222,9 +222,20 @@ local function createPlayerEsp(Compat, State, Scanner)
 
         ensureSpeedPropertyLock(hum)
 
-        -- Enforce fast WalkSpeed while sweeping with Toothbrush/Brush/any Tool OR custom WalkSpeed
+        -- Enforce fast WalkSpeed & native SweepSpeed/WalkSpeedStat attributes (ClientSystems.Brushes L164-165)
         local wantSpd = desiredWalkSpeed()
         if wantSpd then
+            local lp = Players and Players.LocalPlayer
+            if lp then
+                pcall(function()
+                    if lp:GetAttribute("SweepSpeed") ~= nil and lp:GetAttribute("SweepSpeed") ~= wantSpd then
+                        lp:SetAttribute("SweepSpeed", wantSpd)
+                    end
+                    if lp:GetAttribute("WalkSpeedStat") ~= nil and lp:GetAttribute("WalkSpeedStat") ~= wantSpd then
+                        lp:SetAttribute("WalkSpeedStat", wantSpd)
+                    end
+                end)
+            end
             if hum.WalkSpeed < wantSpd or State.cfg.speed_enabled then
                 settingSpeedGuard = true
                 hum.WalkSpeed = wantSpd

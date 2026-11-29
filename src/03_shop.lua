@@ -108,35 +108,56 @@ local function createShop(Compat, State, Scanner)
         local availableCash = math.max(0, State.stats.cash - (State.cfg.cash_reserve or 0))
         local bought = 0
 
-        -- 1) Try visible/open Upgrade/Brush buttons in PlayerGui first
+        -- 1) Try Sweep The Moon's native UpgradeTree nodes (`Node_<key>:<ring>`) + generic shop buttons in PlayerGui
         local lp = Players and Players.LocalPlayer
         local pg = Compat.getPlayerGui(lp)
         if pg then
             local ownGui = pg:FindFirstChild("LaMatanzaSTM")
             local candidates = {}
             for _, desc in ipairs(pg:GetDescendants()) do
-                if desc:IsA("TextButton") and desc.Parent and (not ownGui or not desc:IsDescendantOf(ownGui)) then
-                    local container = desc.Parent
-                    local labelText = string.lower((desc.Name or "") .. " " .. (desc.Text or "") .. " " .. (container.Name or ""))
-                    if string.find(labelText, "upgrade", 1, true)
-                        or string.find(labelText, "buy", 1, true)
-                        or string.find(labelText, "payout", 1, true)
-                        or string.find(labelText, "width", 1, true)
-                        or string.find(labelText, "power", 1, true)
-                        or string.find(labelText, "canister", 1, true)
-                        or string.find(labelText, "tile", 1, true)
-                        or string.find(labelText, "speed", 1, true)
-                        or string.find(labelText, "brush", 1, true) then
-                        local score = scoreUpgradeText(labelText)
-                        if score > 0 then
-                            local cost = extractCostFromContainer(container) or extractCostFromContainer(desc) or 0
-                            if (cost == 0 and State.cfg.free_upgrades_1st) or (cost <= availableCash) then
-                                table.insert(candidates, {
-                                    btn = desc,
-                                    cost = cost,
-                                    score = (cost == 0 and State.cfg.free_upgrades_1st) and (1000 + score) or score,
-                                    name = labelText,
-                                })
+                if desc.Parent and (not ownGui or not desc:IsDescendantOf(ownGui)) then
+                    -- Native Sweep The Moon UpgradeTree node (`Node_payout:1`, `Node_headWidth:2`, etc.)
+                    if desc:IsA("Frame") and string.sub(desc.Name, 1, 5) == "Node_" then
+                        local nextRing = desc:FindFirstChild("NextRing")
+                        if not nextRing or nextRing.Visible then
+                            local nodeKey = string.lower(desc.Name)
+                            local score = scoreUpgradeText(nodeKey)
+                            if score > 0 then
+                                local cost = extractCostFromContainer(desc) or 0
+                                local clickBtn = desc:FindFirstChildWhichIsA("TextButton", true) or desc:FindFirstChildWhichIsA("ImageButton", true)
+                                if clickBtn and ((cost == 0 and State.cfg.free_upgrades_1st) or (cost <= availableCash)) then
+                                    table.insert(candidates, {
+                                        btn = clickBtn,
+                                        cost = cost,
+                                        score = (cost == 0 and State.cfg.free_upgrades_1st) and (1000 + score) or (200 + score),
+                                        name = nodeKey,
+                                    })
+                                end
+                            end
+                        end
+                    elseif desc:IsA("TextButton") then
+                        local container = desc.Parent
+                        local labelText = string.lower((desc.Name or "") .. " " .. (desc.Text or "") .. " " .. (container.Name or ""))
+                        if string.find(labelText, "upgrade", 1, true)
+                            or string.find(labelText, "buy", 1, true)
+                            or string.find(labelText, "payout", 1, true)
+                            or string.find(labelText, "width", 1, true)
+                            or string.find(labelText, "power", 1, true)
+                            or string.find(labelText, "canister", 1, true)
+                            or string.find(labelText, "tile", 1, true)
+                            or string.find(labelText, "speed", 1, true)
+                            or string.find(labelText, "brush", 1, true) then
+                            local score = scoreUpgradeText(labelText)
+                            if score > 0 then
+                                local cost = extractCostFromContainer(container) or extractCostFromContainer(desc) or 0
+                                if (cost == 0 and State.cfg.free_upgrades_1st) or (cost <= availableCash) then
+                                    table.insert(candidates, {
+                                        btn = desc,
+                                        cost = cost,
+                                        score = (cost == 0 and State.cfg.free_upgrades_1st) and (1000 + score) or score,
+                                        name = labelText,
+                                    })
+                                end
                             end
                         end
                     end

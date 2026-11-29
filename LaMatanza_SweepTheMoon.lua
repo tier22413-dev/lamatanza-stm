@@ -1118,38 +1118,44 @@ local function createScanner(Compat, State)
         local origin = hrp and hrp.Position or Vector3.new(0, 0, 0)
         local maxTiles = 600
 
-        -- 1) Dedicated Sweep The Moon folders first (fast & exact — ignores DustBackdrop/deco!)
+        -- 1) Dedicated Sweep The Moon DustClient (40,000+ rotated WedgePart triangles — nearest-first spatial sample!)
         local dustClient = Workspace:FindFirstChild("DustClient")
         if dustClient then
-            local dList = dustClient:GetDescendants()
-            for idx, inst in ipairs(dList) do
-                if yieldSafe and (idx % 350 == 0) then
+            local dList = dustClient:GetChildren()
+            local total = #dList
+            local step = math.max(1, math.floor(total / 2500))
+            local candidates = {}
+            for idx = 1, total, step do
+                if yieldSafe and (idx % (step * 400) == 0) then
                     task.wait()
                     if not State.running then
                         isScanningWorkspace = false
                         return
                     end
                 end
-                if #newTiles >= maxTiles then break end
-                if inst:IsA("BasePart") and inst.Transparency < 0.95 then
-                    local isDirty, isGolden = classifyTilePart(inst)
-                    if isDirty or (inst.Size.X <= 80 and inst.Size.Z <= 80 and inst.Size.X >= 0.3) then
-                        local pos = inst.Position
-                        table.insert(newTiles, {
-                            part = inst,
-                            pos = pos,
-                            sizeX = math.max(4, inst.Size.X),
-                            sizeZ = math.max(4, inst.Size.Z),
-                            topY = pos.Y + inst.Size.Y * 0.5,
-                            key = string.format("%d_%d", math.floor(pos.X + 0.5), math.floor(pos.Z + 0.5)),
-                            quad = computeQuadrantKey(inst),
-                            golden = isGolden,
-                            prompt = inst:FindFirstChildOfClass("ProximityPrompt"),
-                            click = inst:FindFirstChildOfClass("ClickDetector"),
-                            dist = (pos - origin).Magnitude,
-                        })
-                    end
+                local inst = dList[idx]
+                if inst and inst:IsA("BasePart") and inst.Transparency < 0.95 then
+                    local pos = inst.Position
+                    local dist = (pos - origin).Magnitude
+                    table.insert(candidates, {
+                        part = inst,
+                        pos = pos,
+                        -- DustFloor is a rotated WedgePart where Size.X is thickness (~1) and Size.Y/Z are floor edges!
+                        sizeX = inst:IsA("WedgePart") and math.clamp(inst.Size.Z, 4, 24) or math.clamp(inst.Size.X, 4, 32),
+                        sizeZ = inst:IsA("WedgePart") and math.clamp(inst.Size.Y, 4, 24) or math.clamp(inst.Size.Z, 4, 32),
+                        topY = pos.Y, -- never add Size.Y*0.5 on rotated WedgePart; getGroundY raycasts exact floor!
+                        key = string.format("%d_%d", math.floor(pos.X / 4), math.floor(pos.Z / 4)),
+                        quad = computeQuadrantKey(inst),
+                        golden = inst:GetAttribute("Golden") == true,
+                        prompt = nil,
+                        click = nil,
+                        dist = dist,
+                    })
                 end
+            end
+            table.sort(candidates, function(a, b) return a.dist < b.dist end)
+            for i = 1, math.min(#candidates, maxTiles) do
+                newTiles[i] = candidates[i]
             end
         end
 
@@ -1675,12 +1681,32 @@ local function createFarm(Compat, State, Scanner)
                 pcall(mouse1release)
             end
         end
+        pcall(function()
+            local lp = Compat.service("Players").LocalPlayer
+            if lp and lp:GetAttribute("AutoSweepOn") == true then
+                lp:SetAttribute("AutoSweepOn", false)
+                lp:SetAttribute("SweepToggle", false)
+            end
+        end)
     end
 
     local function syncHoldSweep()
+        -- Engage Sweep The Moon's native AutoSweepOn/SweepToggle attribute when sweeping
+        pcall(function()
+            local lp = Compat.service("Players").LocalPlayer
+            if lp and lp:GetAttribute("SweepReady") == true then
+                lp:SetAttribute("AutoSweepOn", true)
+                lp:SetAttribute("SweepToggle", true)
+            end
+        end)
         -- Never hold physical LMB while the LA MATANZA menu is visible (prevents accidental UI drags!)
         if State.cfg.menu_visible then
-            F.releaseHold()
+            if holdingMouse then
+                holdingMouse = false
+                if type(mouse1release) == "function" then
+                    pcall(mouse1release)
+                end
+            end
             return
         end
         if type(mouse1press) == "function" then
@@ -1693,7 +1719,10 @@ local function createFarm(Compat, State, Scanner)
                 holdingMouse = true
                 pcall(mouse1press)
             elseif not active and holdingMouse then
-                F.releaseHold()
+                holdingMouse = false
+                if type(mouse1release) == "function" then
+                    pcall(mouse1release)
+                end
             end
         end
     end
@@ -2411,35 +2440,56 @@ local function createShop(Compat, State, Scanner)
         local availableCash = math.max(0, State.stats.cash - (State.cfg.cash_reserve or 0))
         local bought = 0
 
-        -- 1) Try visible/open Upgrade/Brush buttons in PlayerGui first
+        -- 1) Try Sweep The Moon's native UpgradeTree nodes (`Node_<key>:<ring>`) + generic shop buttons in PlayerGui
         local lp = Players and Players.LocalPlayer
         local pg = Compat.getPlayerGui(lp)
         if pg then
             local ownGui = pg:FindFirstChild("LaMatanzaSTM")
             local candidates = {}
             for _, desc in ipairs(pg:GetDescendants()) do
-                if desc:IsA("TextButton") and desc.Parent and (not ownGui or not desc:IsDescendantOf(ownGui)) then
-                    local container = desc.Parent
-                    local labelText = string.lower((desc.Name or "") .. " " .. (desc.Text or "") .. " " .. (container.Name or ""))
-                    if string.find(labelText, "upgrade", 1, true)
-                        or string.find(labelText, "buy", 1, true)
-                        or string.find(labelText, "payout", 1, true)
-                        or string.find(labelText, "width", 1, true)
-                        or string.find(labelText, "power", 1, true)
-                        or string.find(labelText, "canister", 1, true)
-                        or string.find(labelText, "tile", 1, true)
-                        or string.find(labelText, "speed", 1, true)
-                        or string.find(labelText, "brush", 1, true) then
-                        local score = scoreUpgradeText(labelText)
-                        if score > 0 then
-                            local cost = extractCostFromContainer(container) or extractCostFromContainer(desc) or 0
-                            if (cost == 0 and State.cfg.free_upgrades_1st) or (cost <= availableCash) then
-                                table.insert(candidates, {
-                                    btn = desc,
-                                    cost = cost,
-                                    score = (cost == 0 and State.cfg.free_upgrades_1st) and (1000 + score) or score,
-                                    name = labelText,
-                                })
+                if desc.Parent and (not ownGui or not desc:IsDescendantOf(ownGui)) then
+                    -- Native Sweep The Moon UpgradeTree node (`Node_payout:1`, `Node_headWidth:2`, etc.)
+                    if desc:IsA("Frame") and string.sub(desc.Name, 1, 5) == "Node_" then
+                        local nextRing = desc:FindFirstChild("NextRing")
+                        if not nextRing or nextRing.Visible then
+                            local nodeKey = string.lower(desc.Name)
+                            local score = scoreUpgradeText(nodeKey)
+                            if score > 0 then
+                                local cost = extractCostFromContainer(desc) or 0
+                                local clickBtn = desc:FindFirstChildWhichIsA("TextButton", true) or desc:FindFirstChildWhichIsA("ImageButton", true)
+                                if clickBtn and ((cost == 0 and State.cfg.free_upgrades_1st) or (cost <= availableCash)) then
+                                    table.insert(candidates, {
+                                        btn = clickBtn,
+                                        cost = cost,
+                                        score = (cost == 0 and State.cfg.free_upgrades_1st) and (1000 + score) or (200 + score),
+                                        name = nodeKey,
+                                    })
+                                end
+                            end
+                        end
+                    elseif desc:IsA("TextButton") then
+                        local container = desc.Parent
+                        local labelText = string.lower((desc.Name or "") .. " " .. (desc.Text or "") .. " " .. (container.Name or ""))
+                        if string.find(labelText, "upgrade", 1, true)
+                            or string.find(labelText, "buy", 1, true)
+                            or string.find(labelText, "payout", 1, true)
+                            or string.find(labelText, "width", 1, true)
+                            or string.find(labelText, "power", 1, true)
+                            or string.find(labelText, "canister", 1, true)
+                            or string.find(labelText, "tile", 1, true)
+                            or string.find(labelText, "speed", 1, true)
+                            or string.find(labelText, "brush", 1, true) then
+                            local score = scoreUpgradeText(labelText)
+                            if score > 0 then
+                                local cost = extractCostFromContainer(container) or extractCostFromContainer(desc) or 0
+                                if (cost == 0 and State.cfg.free_upgrades_1st) or (cost <= availableCash) then
+                                    table.insert(candidates, {
+                                        btn = desc,
+                                        cost = cost,
+                                        score = (cost == 0 and State.cfg.free_upgrades_1st) and (1000 + score) or score,
+                                        name = labelText,
+                                    })
+                                end
                             end
                         end
                     end
@@ -2787,9 +2837,20 @@ local function createPlayerEsp(Compat, State, Scanner)
 
         ensureSpeedPropertyLock(hum)
 
-        -- Enforce fast WalkSpeed while sweeping with Toothbrush/Brush/any Tool OR custom WalkSpeed
+        -- Enforce fast WalkSpeed & native SweepSpeed/WalkSpeedStat attributes (ClientSystems.Brushes L164-165)
         local wantSpd = desiredWalkSpeed()
         if wantSpd then
+            local lp = Players and Players.LocalPlayer
+            if lp then
+                pcall(function()
+                    if lp:GetAttribute("SweepSpeed") ~= nil and lp:GetAttribute("SweepSpeed") ~= wantSpd then
+                        lp:SetAttribute("SweepSpeed", wantSpd)
+                    end
+                    if lp:GetAttribute("WalkSpeedStat") ~= nil and lp:GetAttribute("WalkSpeedStat") ~= wantSpd then
+                        lp:SetAttribute("WalkSpeedStat", wantSpd)
+                    end
+                end)
+            end
             if hum.WalkSpeed < wantSpd or State.cfg.speed_enabled then
                 settingSpeedGuard = true
                 hum.WalkSpeed = wantSpd

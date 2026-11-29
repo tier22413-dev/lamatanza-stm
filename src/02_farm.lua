@@ -38,12 +38,32 @@ local function createFarm(Compat, State, Scanner)
                 pcall(mouse1release)
             end
         end
+        pcall(function()
+            local lp = Compat.service("Players").LocalPlayer
+            if lp and lp:GetAttribute("AutoSweepOn") == true then
+                lp:SetAttribute("AutoSweepOn", false)
+                lp:SetAttribute("SweepToggle", false)
+            end
+        end)
     end
 
     local function syncHoldSweep()
+        -- Engage Sweep The Moon's native AutoSweepOn/SweepToggle attribute when sweeping
+        pcall(function()
+            local lp = Compat.service("Players").LocalPlayer
+            if lp and lp:GetAttribute("SweepReady") == true then
+                lp:SetAttribute("AutoSweepOn", true)
+                lp:SetAttribute("SweepToggle", true)
+            end
+        end)
         -- Never hold physical LMB while the LA MATANZA menu is visible (prevents accidental UI drags!)
         if State.cfg.menu_visible then
-            F.releaseHold()
+            if holdingMouse then
+                holdingMouse = false
+                if type(mouse1release) == "function" then
+                    pcall(mouse1release)
+                end
+            end
             return
         end
         if type(mouse1press) == "function" then
@@ -56,7 +76,10 @@ local function createFarm(Compat, State, Scanner)
                 holdingMouse = true
                 pcall(mouse1press)
             elseif not active and holdingMouse then
-                F.releaseHold()
+                holdingMouse = false
+                if type(mouse1release) == "function" then
+                    pcall(mouse1release)
+                end
             end
         end
     end

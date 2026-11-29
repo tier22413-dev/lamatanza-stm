@@ -458,38 +458,44 @@ local function createScanner(Compat, State)
         local origin = hrp and hrp.Position or Vector3.new(0, 0, 0)
         local maxTiles = 600
 
-        -- 1) Dedicated Sweep The Moon folders first (fast & exact — ignores DustBackdrop/deco!)
+        -- 1) Dedicated Sweep The Moon DustClient (40,000+ rotated WedgePart triangles — nearest-first spatial sample!)
         local dustClient = Workspace:FindFirstChild("DustClient")
         if dustClient then
-            local dList = dustClient:GetDescendants()
-            for idx, inst in ipairs(dList) do
-                if yieldSafe and (idx % 350 == 0) then
+            local dList = dustClient:GetChildren()
+            local total = #dList
+            local step = math.max(1, math.floor(total / 2500))
+            local candidates = {}
+            for idx = 1, total, step do
+                if yieldSafe and (idx % (step * 400) == 0) then
                     task.wait()
                     if not State.running then
                         isScanningWorkspace = false
                         return
                     end
                 end
-                if #newTiles >= maxTiles then break end
-                if inst:IsA("BasePart") and inst.Transparency < 0.95 then
-                    local isDirty, isGolden = classifyTilePart(inst)
-                    if isDirty or (inst.Size.X <= 80 and inst.Size.Z <= 80 and inst.Size.X >= 0.3) then
-                        local pos = inst.Position
-                        table.insert(newTiles, {
-                            part = inst,
-                            pos = pos,
-                            sizeX = math.max(4, inst.Size.X),
-                            sizeZ = math.max(4, inst.Size.Z),
-                            topY = pos.Y + inst.Size.Y * 0.5,
-                            key = string.format("%d_%d", math.floor(pos.X + 0.5), math.floor(pos.Z + 0.5)),
-                            quad = computeQuadrantKey(inst),
-                            golden = isGolden,
-                            prompt = inst:FindFirstChildOfClass("ProximityPrompt"),
-                            click = inst:FindFirstChildOfClass("ClickDetector"),
-                            dist = (pos - origin).Magnitude,
-                        })
-                    end
+                local inst = dList[idx]
+                if inst and inst:IsA("BasePart") and inst.Transparency < 0.95 then
+                    local pos = inst.Position
+                    local dist = (pos - origin).Magnitude
+                    table.insert(candidates, {
+                        part = inst,
+                        pos = pos,
+                        -- DustFloor is a rotated WedgePart where Size.X is thickness (~1) and Size.Y/Z are floor edges!
+                        sizeX = inst:IsA("WedgePart") and math.clamp(inst.Size.Z, 4, 24) or math.clamp(inst.Size.X, 4, 32),
+                        sizeZ = inst:IsA("WedgePart") and math.clamp(inst.Size.Y, 4, 24) or math.clamp(inst.Size.Z, 4, 32),
+                        topY = pos.Y, -- never add Size.Y*0.5 on rotated WedgePart; getGroundY raycasts exact floor!
+                        key = string.format("%d_%d", math.floor(pos.X / 4), math.floor(pos.Z / 4)),
+                        quad = computeQuadrantKey(inst),
+                        golden = inst:GetAttribute("Golden") == true,
+                        prompt = nil,
+                        click = nil,
+                        dist = dist,
+                    })
                 end
+            end
+            table.sort(candidates, function(a, b) return a.dist < b.dist end)
+            for i = 1, math.min(#candidates, maxTiles) do
+                newTiles[i] = candidates[i]
             end
         end
 
