@@ -18,6 +18,8 @@ local function createPlayerEsp(Compat, State, Scanner)
     local boundHumanoid = nil
     local speedSignalConn = nil
     local settingSpeedGuard = false
+    local lastSeat = nil
+    local intentionalExitUntil = 0
     local vehicleOrigAttrs = {} -- [Model] = { Speed = num, Accel = num, TurnRate = num, Reverse = num }
 
     local function applyVehicleModelBoost(vehModel, enable)
@@ -31,19 +33,21 @@ local function createPlayerEsp(Compat, State, Scanner)
                     Reverse  = vehModel:GetAttribute("Reverse"),
                 }
             end
-            local targetSpd = math.max(30, State.cfg.vehicle_speed or 135)
+            local targetSpd  = math.clamp(tonumber(State.cfg.vehicle_speed) or 65, 16, 300)
+            local targetAcc  = math.clamp(tonumber(State.cfg.vehicle_accel) or 0.25, 0.05, 2.0)
+            local targetTurn = math.clamp(tonumber(State.cfg.vehicle_turn) or 1.8, 0.4, 5.0)
             pcall(function()
                 if vehModel:GetAttribute("Speed") ~= targetSpd then
                     vehModel:SetAttribute("Speed", targetSpd)
                 end
-                if (tonumber(vehModel:GetAttribute("Accel")) or 0) < 3.5 then
-                    vehModel:SetAttribute("Accel", 3.5)
+                if vehModel:GetAttribute("Accel") ~= targetAcc then
+                    vehModel:SetAttribute("Accel", targetAcc)
                 end
-                if (tonumber(vehModel:GetAttribute("TurnRate")) or 0) < 2.4 then
-                    vehModel:SetAttribute("TurnRate", 2.4)
+                if vehModel:GetAttribute("TurnRate") ~= targetTurn then
+                    vehModel:SetAttribute("TurnRate", targetTurn)
                 end
-                if (tonumber(vehModel:GetAttribute("Reverse")) or 0) < 0.9 then
-                    vehModel:SetAttribute("Reverse", 0.9)
+                if (tonumber(vehModel:GetAttribute("Reverse")) or 0) < 0.7 then
+                    vehModel:SetAttribute("Reverse", 0.7)
                 end
             end)
         elseif vehicleOrigAttrs[vehModel] then
@@ -178,29 +182,54 @@ local function createPlayerEsp(Compat, State, Scanner)
     function PE.stepMovement(dt)
         local char, hrp, hum = Scanner.getRootPart()
         if not char or not hrp or not hum then return end
+
+        -- Track deliberate Spacebar exit so Anti-Eject never traps the user when they want to get out
+        if UIS and UIS.IsKeyDown then
+            local okSp, spaceDown = pcall(function() return UIS:IsKeyDown(Enum.KeyCode.Space) end)
+            if okSp and spaceDown then
+                intentionalExitUntil = os.clock() + 1.5
+            end
+        end
+
         local seat = Scanner.getCurrentVehicleSeat()
 
-        -- Vehicle / Sweeper / Rover Boost (native Sweep The Moon Speed/Accel/TurnRate/Reverse attributes — zero ejects!)
+        -- If unexpectedly ejected from vehicle without pressing Spacebar, immediately re-seat!
+        if not seat and lastSeat and State.cfg.vehicle_anti_eject then
+            if os.clock() > intentionalExitUntil and lastSeat.Parent and lastSeat.Parent.Parent then
+                local seatDist = (lastSeat.Position - hrp.Position).Magnitude
+                if seatDist <= 28 then
+                    pcall(function()
+                        hum.Jump = false
+                        lastSeat:Sit(hum)
+                    end)
+                    seat = Scanner.getCurrentVehicleSeat() or lastSeat
+                else
+                    lastSeat = nil
+                end
+            elseif os.clock() <= intentionalExitUntil then
+                lastSeat = nil
+            end
+        end
+
+        -- Vehicle / Sweeper / Rover Boost (ONLY modify Model attributes that ClientSystems.Vehicles reads — NEVER write VehicleSeat Torque/MaxSpeed or touch SeatWeld!)
         if seat then
+            lastSeat = seat
             local vehModel = seat.Parent
             if State.cfg.vehicle_boost or State.cfg.auto_100_moon then
                 if vehModel and vehModel:IsA("Model") then
                     applyVehicleModelBoost(vehModel, true)
                 end
-                local targetSpd = math.max(30, State.cfg.vehicle_speed or 135)
-                if seat:IsA("VehicleSeat") then
-                    pcall(function()
-                        seat.MaxSpeed = targetSpd
-                        if seat.Torque and seat.Torque < 25000 then
-                            seat.Torque = 25000
-                        end
-                        if seat.TurnSpeed and seat.TurnSpeed < 2.5 then
-                            seat.TurnSpeed = 2.5
-                        end
-                    end)
-                end
             elseif vehModel and vehModel:IsA("Model") then
                 applyVehicleModelBoost(vehModel, false)
+            end
+            if State.cfg.vehicle_anti_eject then
+                pcall(function()
+                    if Enum and Enum.HumanoidStateType then
+                        hum:SetStateEnabled(Enum.HumanoidStateType.FallingDown, false)
+                        hum:SetStateEnabled(Enum.HumanoidStateType.Ragdoll, false)
+                    end
+                    hum.Jump = false
+                end)
             end
             -- Never touch WalkSpeed, JumpPower, Fly, Noclip, or hrp.CFrame while seated!
             return

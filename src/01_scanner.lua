@@ -108,9 +108,28 @@ local function createScanner(Compat, State)
                 if dc then table.insert(ignore, dc) end
                 local bv = Workspace:FindFirstChild("BrushVisuals")
                 if bv then table.insert(ignore, bv) end
+                local cb = Workspace:FindFirstChild("CentralBuilding")
+                if cb then
+                    local shell = cb:FindFirstChild("Shell")
+                    if shell then
+                        local roof = shell:FindFirstChild("Roof")
+                        if roof then table.insert(ignore, roof) end
+                    end
+                end
+                for _, d in ipairs(S.deposits) do
+                    if d.part and d.part.Parent and string.lower(d.part.Name) == "intakezone" then
+                        table.insert(ignore, d.part)
+                    end
+                end
+                for _, v in ipairs(S.vehicleUploads) do
+                    if v.part and v.part.Parent then
+                        table.insert(ignore, v.part)
+                    end
+                end
                 rp.FilterType = Enum.RaycastFilterType.Exclude
                 rp.FilterDescendantsInstances = ignore
-                return Workspace:Raycast(Vector3.new(x, (fallbackY or 20) + 60, z), Vector3.new(0, -160, 0), rp)
+                local startY = (fallbackY ~= nil and fallbackY < 15) and (fallbackY + 12) or ((fallbackY or 20) + 45)
+                return Workspace:Raycast(Vector3.new(x, startY, z), Vector3.new(0, -140, 0), rp)
             end)
             if ok and res and res.Position then
                 return res.Position.Y
@@ -234,23 +253,31 @@ local function createScanner(Compat, State)
                 end
             end
 
-            -- If seated in a Vehicle, read Vehicle's Kg / MaxKg / Fill / VehicleFull!
+            -- If seated in a Vehicle, read Vehicle's Kg / MaxKg (or LocalPlayer VehicleKg/VehicleMaxKg)
             local seat = S.getCurrentVehicleSeat()
             local vehModel = seat and seat.Parent
             if vehModel and vehModel:IsA("Model") and type(vehModel:GetAttribute("MaxKg")) == "number" then
-                local vKg = tonumber(vehModel:GetAttribute("Kg")) or 0
-                local vMax = tonumber(vehModel:GetAttribute("MaxKg")) or 1
+                local vKg = tonumber(vehModel:GetAttribute("Kg")) or tonumber(lp:GetAttribute("VehicleKg")) or 0
+                local vMax = tonumber(vehModel:GetAttribute("MaxKg")) or tonumber(lp:GetAttribute("VehicleMaxKg")) or 1
                 foundCanCur = vKg
                 foundCanMax = vMax
                 if vehModel:GetAttribute("VehicleFull") == true then
                     st.canisterPct = 100
                 end
             else
-                local tank = lp:GetAttribute("Tank")
-                local tankCap = lp:GetAttribute("TankCapacity")
-                if type(tank) == "number" and type(tankCap) == "number" and tankCap > 0 then
-                    foundCanCur = tank
-                    foundCanMax = tankCap
+                -- Prefer CanisterKg/CanisterMaxKg (matches HUD "0.00 / 100 kg") over scaled Tank/TankCapacity (51200)
+                local canKg = lp:GetAttribute("CanisterKg")
+                local canMaxKg = lp:GetAttribute("CanisterMaxKg")
+                if type(canKg) == "number" and type(canMaxKg) == "number" and canMaxKg > 0 then
+                    foundCanCur = canKg
+                    foundCanMax = canMaxKg
+                else
+                    local tank = lp:GetAttribute("Tank")
+                    local tankCap = lp:GetAttribute("TankCapacity")
+                    if type(tank) == "number" and type(tankCap) == "number" and tankCap > 0 then
+                        foundCanCur = tank
+                        foundCanMax = tankCap
+                    end
                 end
                 if lp:GetAttribute("TankFull") == true then
                     st.canisterPct = 100

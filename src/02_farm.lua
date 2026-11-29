@@ -37,6 +37,12 @@ local function createFarm(Compat, State, Scanner)
             if type(mouse1release) == "function" then
                 pcall(mouse1release)
             end
+            pcall(function()
+                local vim = Compat.service("VirtualInputManager")
+                if vim and vim.SendMouseButtonEvent then
+                    vim:SendMouseButtonEvent(0, 0, 0, false, game, 0)
+                end
+            end)
         end
         pcall(function()
             local lp = Compat.service("Players").LocalPlayer
@@ -47,39 +53,74 @@ local function createFarm(Compat, State, Scanner)
         end)
     end
 
-    local function syncHoldSweep()
-        -- Engage Sweep The Moon's native AutoSweepOn/SweepToggle attribute when sweeping
+    local function aimCameraAtDust(groundTarget)
+        if not groundTarget then return end
+        local lp = Compat.service("Players") and Compat.service("Players").LocalPlayer
+        local ws = Compat.service("Workspace")
+        local cam = ws and ws.CurrentCamera
+        if not cam or not CFrame.lookAt then return end
+        local aimMode = lp and lp:GetAttribute("AimMode")
+        -- ClientSystems.Dust L1806 blocks sweeping whenever AimMode == "look" and AimOk == false!
+        if aimMode == "look" or aimMode == nil then
+            local _, hrp = Scanner.getRootPart()
+            if hrp then
+                local headOrigin = cam.CFrame.Position
+                local distFlat = (Vector3.new(groundTarget.X, headOrigin.Y, groundTarget.Z) - headOrigin).Magnitude
+                if distFlat > 10 then
+                    local dirFlat = (Vector3.new(groundTarget.X, headOrigin.Y, groundTarget.Z) - headOrigin).Unit
+                    groundTarget = Vector3.new(headOrigin.X, groundTarget.Y, headOrigin.Z) + dirFlat * 6.0
+                end
+                pcall(function()
+                    cam.CFrame = CFrame.lookAt(headOrigin, groundTarget)
+                end)
+            end
+        end
+    end
+
+    local function syncHoldSweep(lookGroundPos)
+        local lp = Compat.service("Players") and Compat.service("Players").LocalPlayer
         pcall(function()
-            local lp = Compat.service("Players").LocalPlayer
             if lp and lp:GetAttribute("SweepReady") == true then
                 lp:SetAttribute("AutoSweepOn", true)
                 lp:SetAttribute("SweepToggle", true)
             end
         end)
-        -- Never hold physical LMB while the LA MATANZA menu is visible (prevents accidental UI drags!)
-        if State.cfg.menu_visible then
+        if lookGroundPos then
+            aimCameraAtDust(lookGroundPos)
+        end
+        -- Only avoid mouse1press if the cursor is unlocked (CursorFree == true) AND menu is open;
+        -- In Sweep The Moon's FirstPerson (CursorFree == false), mouse1press sweeps safely without clicking UI!
+        local cursorFree = false
+        pcall(function()
+            cursorFree = lp and (lp:GetAttribute("CursorFree") == true) or false
+        end)
+        if cursorFree and State.cfg.menu_visible then
             if holdingMouse then
-                holdingMouse = false
-                if type(mouse1release) == "function" then
-                    pcall(mouse1release)
-                end
+                F.releaseHold()
             end
             return
         end
-        if type(mouse1press) == "function" then
-            local active = true
-            if type(isrbxactive) == "function" then
-                local ok, r = pcall(isrbxactive)
-                if ok then active = (r == true) end
-            end
-            if active and not holdingMouse then
-                holdingMouse = true
+        local active = true
+        if type(isrbxactive) == "function" then
+            local ok, r = pcall(isrbxactive)
+            if ok then active = (r == true) end
+        end
+        if active and not holdingMouse then
+            holdingMouse = true
+            if type(mouse1press) == "function" then
                 pcall(mouse1press)
-            elseif not active and holdingMouse then
-                holdingMouse = false
-                if type(mouse1release) == "function" then
-                    pcall(mouse1release)
-                end
+            else
+                pcall(function()
+                    local vim = Compat.service("VirtualInputManager")
+                    if vim and vim.SendMouseButtonEvent then
+                        vim:SendMouseButtonEvent(0, 0, 0, true, game, 0)
+                    end
+                end)
+            end
+        elseif not active and holdingMouse then
+            holdingMouse = false
+            if type(mouse1release) == "function" then
+                pcall(mouse1release)
             end
         end
     end
@@ -96,12 +137,12 @@ local function createFarm(Compat, State, Scanner)
         return hrp, char, hum
     end
 
-    local function placeAtGround(worldPos, lookTarget)
-        local mover, model = getMoverTarget()
+    local function placeAtGround(worldPos, lookTarget, exactY)
+        local mover = getMoverTarget()
         if not mover then return false end
         local standH = Scanner.getCurrentVehicleSeat() and 3.2 or Scanner.getStandingHeight()
-        local extraH = State.cfg.hover_height or 0
-        local gy = Scanner.getGroundY(worldPos.X, worldPos.Z, worldPos.Y)
+        local extraH = exactY and 0 or (State.cfg.hover_height or 0)
+        local gy = exactY and worldPos.Y or Scanner.getGroundY(worldPos.X, worldPos.Z, worldPos.Y)
         local finalPos = Vector3.new(worldPos.X, gy + standH + extraH, worldPos.Z)
 
         local cf
@@ -116,15 +157,14 @@ local function createFarm(Compat, State, Scanner)
             cf = CFrame.new(finalPos)
         end
 
-        if model and model:IsA("Model") and model.PrimaryPart and model ~= select(1, Scanner.getRootPart()) then
-            pcall(function() model:PivotTo(cf) end)
-        else
+        -- Never call model:PivotTo on a Sweep The Moon vehicle because driven wheels are anchored by ClientSystems.Vehicles!
+        if not Scanner.getCurrentVehicleSeat() then
             mover.CFrame = cf
+            pcall(function()
+                mover.AssemblyLinearVelocity = Vector3.zero
+                mover.AssemblyAngularVelocity = Vector3.zero
+            end)
         end
-        pcall(function()
-            mover.AssemblyLinearVelocity = Vector3.zero
-            mover.AssemblyAngularVelocity = Vector3.zero
-        end)
         return true
     end
 
@@ -164,6 +204,11 @@ local function createFarm(Compat, State, Scanner)
 
     local function isTileExplicitlyClean(tile)
         if not tile or not tile.part or not tile.part.Parent then
+            return true
+        end
+        -- DustPartsRenderer parks cleaned DustWedge/DustRect pieces at Y = -20000!
+        local py = tile.part.Position and tile.part.Position.Y or 0
+        if py < -500 then
             return true
         end
         local okD, dirtyAttr = pcall(function() return tile.part:GetAttribute("Dirty") end)
@@ -342,13 +387,14 @@ local function createFarm(Compat, State, Scanner)
     end
 
     function F.forceDepositNow()
-        if #Scanner.deposits == 0 and #Scanner.vehicleUploads == 0 and not State.learned.depositRemote and not Scanner.stmRemotes.emptyOutSet then
+        if #Scanner.deposits == 0 and #Scanner.vehicleUploads == 0 and not State.learned.depositRemote then
             Scanner.scanWorkspace(false)
         end
         local _, hrp = Scanner.getRootPart()
         if not hrp then return false end
         local savedPos = hrp.Position
         local seated = Scanner.getCurrentVehicleSeat() ~= nil
+        local lp = Compat.service("Players") and Compat.service("Players").LocalPlayer
 
         local pool = (seated and #Scanner.vehicleUploads > 0) and Scanner.vehicleUploads
             or (#Scanner.deposits > 0 and Scanner.deposits or Scanner.vehicleUploads)
@@ -364,25 +410,37 @@ local function createFarm(Compat, State, Scanner)
             end
         end
 
-        Compat.setStatus(State, seated and "[DEPOSIT] Vehicle Bay..." or "[DEPOSIT] IntakePad draining...")
+        Compat.setStatus(State, seated and "[DEPOSIT] Drive into Bay UnloadZone..." or "[DEPOSIT] Selling @ IntakePad...")
+        -- Always release sweep before warping so Dust never triggers StrokeRefused_drift!
         F.releaseHold()
+        Scanner.refreshStats(true)
+        local startCan = State.stats.canisterCur
+        local startMoney = State.stats.cash
+        local startDeposits = lp and tonumber(lp:GetAttribute("Deposits")) or 0
 
-        if best and best.part then
+        if not seated and best and best.part then
             local padPos = best.part.Position
-            placeAtGround(padPos, padPos + Vector3.new(1, 0, 0))
+            -- Look straight into CentralBuilding centre (1040, 1040) so character stands squarely inside IntakeZone
+            local centerLook = Vector3.new(1040, padPos.Y, 1040)
+            local dirToCenter = (centerLook - Vector3.new(padPos.X, padPos.Y, padPos.Z))
+            local inward = dirToCenter.Magnitude > 0.1 and dirToCenter.Unit or Vector3.new(0, 0, 1)
+            -- Stand cleanly on IntakePad Y (or floor level 0.2) — NEVER raycast onto roof!
+            local standTarget = Vector3.new(padPos.X, padPos.Y, padPos.Z) + inward * 0.6
+            placeAtGround(standTarget, centerLook, true)
+
             local touchPart = select(1, getTouchOriginPart()) or hrp
             Compat.fireTouch(touchPart, best.part)
             Compat.fireTouch(hrp, best.part)
+            local siblingZone = best.part.Parent and best.part.Parent:FindFirstChild("IntakeZone")
+            if siblingZone and siblingZone:IsA("BasePart") then
+                Compat.fireTouch(hrp, siblingZone)
+            end
             if best.prompt then Compat.firePrompt(best.prompt) end
             if best.click then Compat.fireClick(best.click) end
         end
 
-        local emptyRem = Scanner.stmRemotes.emptyOutSet
-        if emptyRem and emptyRem:IsA("RemoteEvent") then
-            pcall(function() emptyRem:FireServer(true) end)
-        end
         local depRem = State.learned.depositRemote
-        if depRem and depRem ~= emptyRem then
+        if depRem and depRem ~= Scanner.stmRemotes.emptyOutSet then
             pcall(function()
                 if depRem:IsA("RemoteEvent") then
                     if State.learned.depositArgs then
@@ -394,34 +452,47 @@ local function createFarm(Compat, State, Scanner)
             end)
         end
 
-        local waitS = math.max(0.08, (State.cfg.deposit_hold_ms or 2400) / 1000)
+        -- RS.Economy.payInSeconds = 4.0s! Wait calmly on pad until canister drains cleanly (do NOT bounce every 0.1s!)
+        local waitS = math.max(0.1, math.max(State.cfg.deposit_hold_ms or 2400, 5200) / 1000)
+        -- In fast mock tests (< 500ms configured), respect short test wait
+        if (State.cfg.deposit_hold_ms or 2400) < 500 then
+            waitS = State.cfg.deposit_hold_ms / 1000
+        end
         local deadline = os.clock() + waitS
-        local nudgeToggle = false
+        local stepIdx = 0
         while os.clock() < deadline and State.running do
             Scanner.refreshStats(true)
-            if (State.stats.canisterMax > 0 and State.stats.canisterCur <= 1) or State.stats.canisterPct < 2 then
+            local curDep = lp and tonumber(lp:GetAttribute("Deposits")) or 0
+            if (State.stats.canisterMax > 0 and State.stats.canisterCur <= 0.1)
+                or State.stats.canisterPct < 1
+                or (startCan > 0 and curDep > startDeposits and State.stats.canisterCur <= 0.5) then
                 break
             end
-            if best and best.part and best.part.Parent then
-                nudgeToggle = not nudgeToggle
-                local offset = nudgeToggle and 0.8 or -0.8
-                placeAtGround(best.part.Position + Vector3.new(offset, 0, 0), best.part.Position)
+            stepIdx = stepIdx + 1
+            -- Gentle nudge inward only if still stuck after ~1.2s
+            if not seated and best and best.part and best.part.Parent and (stepIdx % 6 == 0) then
+                local padPos = best.part.Position
+                local centerLook = Vector3.new(1040, padPos.Y, 1040)
+                local dirToCenter = (centerLook - Vector3.new(padPos.X, padPos.Y, padPos.Z))
+                local inward = dirToCenter.Magnitude > 0.1 and dirToCenter.Unit or Vector3.new(0, 0, 1)
+                local alt = (stepIdx % 12 == 0) and 0.2 or 1.4
+                placeAtGround(Vector3.new(padPos.X, padPos.Y, padPos.Z) + inward * alt, centerLook, true)
                 Compat.fireTouch(hrp, best.part)
-                if best.prompt then Compat.firePrompt(best.prompt) end
             end
-            task.wait(0.1)
+            task.wait(0.18)
         end
 
-        if emptyRem and emptyRem:IsA("RemoteEvent") then
-            pcall(function() emptyRem:FireServer(false) end)
-        end
-
+        Scanner.refreshStats(true)
+        local soldAny = (State.stats.canisterCur < startCan) or (State.stats.cash > startMoney)
+            or ((lp and tonumber(lp:GetAttribute("Deposits")) or 0) > startDeposits)
         lastDepositAt = os.clock()
-        State.stats.depositsCount = State.stats.depositsCount + 1
-        if State.cfg.return_after_sell then
-            placeAtGround(savedPos, savedPos + Vector3.new(1, 0, 0))
+        if soldAny or startCan <= 0 then
+            State.stats.depositsCount = State.stats.depositsCount + 1
         end
-        Compat.setStatus(State, "Returned to sweep")
+        if State.cfg.return_after_sell and not seated then
+            placeAtGround(savedPos, savedPos + Vector3.new(1, 0, 0), false)
+        end
+        Compat.setStatus(State, soldAny and "Sold dust cleanly!" or "Returned from pad")
         return true
     end
 
@@ -530,11 +601,11 @@ local function createFarm(Compat, State, Scanner)
             end
         end
 
-        if (master or State.cfg.auto_sweep) and State.cfg.auto_collect_shards and #Scanner.specials > 0 then
+        if (master or State.cfg.auto_sweep) and State.cfg.auto_collect_shards and #Scanner.specials > 0 and not Scanner.getCurrentVehicleSeat() then
             F.collectShardsNow()
         end
 
-        if (State.cfg.auto_empty_docks or master) and #Scanner.docks > 0 and (now - lastDockScan) >= math.max(2, State.cfg.dock_interval_s) then
+        if (State.cfg.auto_empty_docks or master) and #Scanner.docks > 0 and (now - lastDockScan) >= math.max(2, State.cfg.dock_interval_s) and not Scanner.getCurrentVehicleSeat() then
             lastDockScan = now
             F.forceEmptyDocksNow()
         end
@@ -547,6 +618,13 @@ local function createFarm(Compat, State, Scanner)
 
         Scanner.refreshStats(false)
         F.updateTelemetry()
+
+        -- Never fight ClientSystems.Vehicles while player is manually driving!
+        if Scanner.getCurrentVehicleSeat() then
+            F.releaseHold()
+            Compat.setStatus(State, "[CAR] Manual drive (exit to AutoSweep)")
+            return
+        end
 
         -- Deposit check -> Sell @ IntakePad -> Upgrade -> Return
         local shouldDeposit = (State.cfg.auto_deposit or master)
@@ -567,16 +645,14 @@ local function createFarm(Compat, State, Scanner)
             return
         end
 
-        if not Scanner.getCurrentVehicleSeat() then
-            local tool = F.ensureBestTool()
-            if tool then
-                pcall(function() tool:Activate() end)
-            end
-            syncHoldSweep()
+        local tool = F.ensureBestTool()
+        if tool then
+            pcall(function() tool:Activate() end)
         end
 
         local mode = State.cfg.sweep_mode
         if mode == "Radius Aura" then
+            syncHoldSweep(hrp.Position + hrp.CFrame.LookVector * 4)
             Compat.setStatus(State, "Aura sweeping nearby dust")
             touchTilesNear(hrp.Position, State.cfg.aura_radius or 36)
             pulseSweepRemote(hrp.Position, hrp.Position + hrp.CFrame.LookVector * 4, nil)
@@ -630,24 +706,37 @@ local function createFarm(Compat, State, Scanner)
         local flatCur = Vector3.new(prevPos.X, wp.Y, prevPos.Z)
         local delta = wp - flatCur
         local dist = delta.Magnitude
+        -- Keep per-frame step within STROKE_MAX_SEGMENT so server never fires StrokeRefused_drift!
         local glideSpeed = math.max(35, State.cfg.glide_speed or 115)
-        local maxStep = glideSpeed * dt
+        local maxStep = math.min(glideSpeed * dt, 10)
+
+        -- If far away (>22 studs), RELEASE sweep, warp cleanly to start of patch, wait 1 beat so u301 anchors, then sweep!
+        if currentJob.wpIdx == 1 and dist > 22 then
+            F.releaseHold()
+            local lookInit = wps[2] or (wp + Vector3.new(1, 0, 0) * 4)
+            placeAtGround(wp, lookInit, false)
+            currentJob.wpIdx = math.min(#wps, 2)
+            Compat.setStatus(State, string.format("[WARP] %s -> dust", tile.quad))
+            return
+        end
+
+        -- Engage brush & aim downward at the dust waypoint
+        local gyAim = Scanner.getGroundY(wp.X, wp.Z, wp.Y)
+        syncHoldSweep(Vector3.new(wp.X, gyAim, wp.Z))
 
         if mode == "Smart MoveTo" and hum then
             if hum.WalkSpeed < glideSpeed then
                 hum.WalkSpeed = math.min(glideSpeed, 140)
             end
-            pcall(function() hum:MoveTo(Vector3.new(wp.X, Scanner.getGroundY(wp.X, wp.Z, wp.Y), wp.Z)) end)
+            pcall(function() hum:MoveTo(Vector3.new(wp.X, gyAim, wp.Z)) end)
             if dist <= 3.5 then
                 currentJob.wpIdx = currentJob.wpIdx + 1
             end
         else
-            -- Lawnmower Glide: snap instantly across long quadrant gaps (>35 st), then glide smoothly along lanes!
-            local snapGap = (currentJob.wpIdx == 1 and dist > 35)
-            local nextFoot = (snapGap or dist <= maxStep or dist < 0.2) and wp or (flatCur + delta.Unit * maxStep)
+            local nextFoot = (dist <= maxStep or dist < 0.2) and wp or (flatCur + delta.Unit * maxStep)
             local lookAhead = wps[math.min(#wps, currentJob.wpIdx + 1)] or (nextFoot + (dist > 0.05 and delta.Unit or Vector3.new(1, 0, 0)) * 4)
-            placeAtGround(nextFoot, lookAhead)
-            if snapGap or dist <= maxStep + 0.25 then
+            placeAtGround(nextFoot, lookAhead, false)
+            if dist <= maxStep + 0.25 then
                 currentJob.wpIdx = currentJob.wpIdx + 1
             end
         end

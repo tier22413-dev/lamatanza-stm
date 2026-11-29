@@ -317,6 +317,13 @@ function Inst:EquipTool(tool)
 end
 
 function Inst:Activate() end
+function Inst:SetStateEnabled() end
+function Inst:Sit(hum)
+    if hum then
+        hum.SeatPart = self
+        self.Occupant = hum
+    end
+end
 
 function Inst:FireServer(...)
     if self._onServer then self._onServer(...) end
@@ -625,6 +632,7 @@ function Mock.install(opts)
 
     return {
         env = env,
+        Workspace = Workspace,
         hui = hui,
         playerGui = playerGui,
         lp = lp,

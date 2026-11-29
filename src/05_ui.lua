@@ -220,7 +220,9 @@ local function createUI(Compat, State, Actions)
         }, track)
 
         local function formatVal(v)
-            if step and step < 1 then
+            if step and step < 0.1 then
+                return string.format("%.2f%s", v, suffix or "")
+            elseif step and step < 1 then
                 return string.format("%.1f%s", v, suffix or "")
             end
             return string.format("%d%s", math.floor(v + 0.5), suffix or "")
@@ -525,8 +527,11 @@ local function createUI(Compat, State, Actions)
         addToggle(gMov, "Custom WalkSpeed & Jump", "speed_enabled")
         addSlider(gMov, "WalkSpeed", "walk_speed", 16, 200, 2, "")
         addSlider(gMov, "JumpPower", "jump_power", 30, 180, 5, "")
+        addToggle(gMov, "Vehicle Anti-Eject (Stay Seated)", "vehicle_anti_eject")
         addToggle(gMov, "Vehicle / Rover Boost", "vehicle_boost")
-        addSlider(gMov, "Vehicle MaxSpeed", "vehicle_speed", 40, 350, 10, "")
+        addSlider(gMov, "Vehicle MaxSpeed", "vehicle_speed", 20, 250, 5, " st/s")
+        addSlider(gMov, "Vehicle Accel Time (low=fast)", "vehicle_accel", 0.05, 1.5, 0.05, "s")
+        addSlider(gMov, "Vehicle TurnRate", "vehicle_turn", 0.6, 4.5, 0.1, " rad")
         addToggle(gMov, "Fly (WASD + Space/Ctrl)", "fly_enabled")
         addSlider(gMov, "Fly Speed", "fly_speed", 20, 250, 5, "")
         addToggle(gMov, "Noclip", "noclip")

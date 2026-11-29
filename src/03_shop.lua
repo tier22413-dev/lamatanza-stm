@@ -114,8 +114,12 @@ local function createShop(Compat, State, Scanner)
         if pg then
             local ownGui = pg:FindFirstChild("LaMatanzaSTM")
             local candidates = {}
+            local buyButton = nil
             for _, desc in ipairs(pg:GetDescendants()) do
                 if desc.Parent and (not ownGui or not desc:IsDescendantOf(ownGui)) then
+                    if desc:IsA("TextButton") and string.lower(desc.Name) == "buy" then
+                        buyButton = desc
+                    end
                     -- Native Sweep The Moon UpgradeTree node (`Node_payout:1`, `Node_headWidth:2`, etc.)
                     if desc:IsA("Frame") and string.sub(desc.Name, 1, 5) == "Node_" then
                         local nextRing = desc:FindFirstChild("NextRing")
@@ -128,6 +132,7 @@ local function createShop(Compat, State, Scanner)
                                 if clickBtn and ((cost == 0 and State.cfg.free_upgrades_1st) or (cost <= availableCash)) then
                                     table.insert(candidates, {
                                         btn = clickBtn,
+                                        isTreeNode = true,
                                         cost = cost,
                                         score = (cost == 0 and State.cfg.free_upgrades_1st) and (1000 + score) or (200 + score),
                                         name = nodeKey,
@@ -172,6 +177,10 @@ local function createShop(Compat, State, Scanner)
             for _, c in ipairs(candidates) do
                 if c.cost == 0 or c.cost <= availableCash then
                     if triggerGuiButton(c.btn) then
+                        if c.isTreeNode and buyButton then
+                            task.wait(0.05)
+                            triggerGuiButton(buyButton)
+                        end
                         bought = bought + 1
                         availableCash = math.max(0, availableCash - c.cost)
                         State.stats.upgradesCount = State.stats.upgradesCount + 1

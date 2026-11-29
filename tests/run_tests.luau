@@ -68,8 +68,8 @@ api.Farm.stepOnce()
 check("Auto Deposit emptied canister & added $400", world.canCur.Value == 0 and world.cashVal.Value == 600, "cash=" .. world.cashVal.Value)
 check("Deposits counter incremented", api.State.stats.depositsCount == 1)
 
--- Sweep remaining 3 tiles in QuadrantB
-for _ = 1, 3 do
+-- Sweep remaining 3 tiles in QuadrantB (allows smooth zero-drift steps + warp frame)
+for _ = 1, 10 do
     api.Farm.stepOnce()
 end
 api.Scanner.scanWorkspace()
@@ -106,6 +106,7 @@ check("WalkSpeed applied", world.hum.WalkSpeed == 64)
 -- Test native Sweep The Moon Vehicle Model attribute boost (Speed/Accel/TurnRate) without ejecting driver!
 local mockCar = world.env.Instance.new("Model")
 mockCar.Name = "Bay2Vehicle"
+mockCar.Parent = world.Workspace
 mockCar:SetAttribute("Speed", 22)
 mockCar:SetAttribute("Accel", 0.6)
 mockCar:SetAttribute("TurnRate", 1.05)
@@ -114,13 +115,26 @@ local mockSeat = world.env.Instance.new("VehicleSeat")
 mockSeat.Name = "DriverSeat"
 mockSeat.Parent = mockCar
 mockSeat.CFrame = world.env.CFrame.new(0, 3, 0)
+world.hrp.CFrame = world.env.CFrame.new(0, 3, 0)
 world.hum.SeatPart = mockSeat
 api.State.cfg.vehicle_boost = true
+api.State.cfg.vehicle_anti_eject = true
 api.State.cfg.vehicle_speed = 150
+api.State.cfg.vehicle_accel = 0.25
+api.State.cfg.vehicle_turn = 1.8
 api.PlayerEsp.stepMovement(0.05)
-check("Native Vehicle Speed/Accel/TurnRate boosted without ejecting",
-    mockCar:GetAttribute("Speed") == 150 and mockCar:GetAttribute("Accel") >= 3.5 and world.hum.SeatPart == mockSeat,
+check("Native Vehicle Speed/Accel/TurnRate calibrated without ejecting",
+    mockCar:GetAttribute("Speed") == 150 and math.abs((mockCar:GetAttribute("Accel") or 0) - 0.25) < 0.01 and math.abs((mockCar:GetAttribute("TurnRate") or 0) - 1.8) < 0.01 and world.hum.SeatPart == mockSeat,
     "spd=" .. tostring(mockCar:GetAttribute("Speed")))
+world.hum.SeatPart = nil
+-- Calling stepMovement without pressing Space should immediately re-seat via Vehicle Anti-Eject!
+api.PlayerEsp.stepMovement(0.05)
+check("Vehicle Anti-Eject re-seats driver after unexpected dismount",
+    world.hum.SeatPart == mockSeat,
+    string.format("seat=%s carPar=%s seatPar=%s dist=%.1f",
+        tostring(world.hum.SeatPart), tostring(mockCar.Parent), tostring(mockSeat.Parent),
+        (mockSeat.Position - world.hrp.Position).Magnitude))
+api.State.cfg.vehicle_anti_eject = false
 world.hum.SeatPart = nil
 world.paintSig:Fire()
 check("DrawingImmediate ESP painted markers", world.getPaintDraws() > 0, "draws=" .. world.getPaintDraws())
