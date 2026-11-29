@@ -161,6 +161,20 @@ ss:Destroy()
 local thr, str = api.Farm.computeVehicleSteer(world.env.Vector3.new(0, 0, 0), world.env.Vector3.new(0, 0, -1), world.env.Vector3.new(20, 0, -20))
 check("Vehicle AutoFarm steering produces valid forward+steer", thr > 0 and math.abs(str) > 0.1)
 
+local secJob = api.Farm.buildSectorJob(64, 64, 2)
+check("Sector 16x16 square builder covers full cell with serpentine passes",
+    secJob.isSector and secJob.minX == 1024 and secJob.maxX == 1040 and #secJob.waypoints >= 4)
+
+-- Test CentralBuilding Attachment Prompt discovery (UpgradeComputerPrompt & ToolRackPrompt)
+local mockCb = world.env.Instance.new("Folder"); mockCb.Name = "CentralBuilding"; mockCb.Parent = world.Workspace
+local mockAtt = world.env.Instance.new("Attachment"); mockAtt.Parent = mockCb
+local mockUp = world.env.Instance.new("ProximityPrompt"); mockUp.Name = "UpgradeComputerPrompt"; mockUp.Parent = mockAtt
+local mockTr = world.env.Instance.new("ProximityPrompt"); mockTr.Name = "ToolRackPrompt"; mockTr.Parent = mockAtt
+api.Scanner.scanWorkspace(false)
+check("Scanner discovers CentralBuilding Attachment Prompts",
+    api.Scanner.upgradeComputer ~= nil and api.Scanner.upgradeComputer.prompt == mockUp and api.Scanner.toolRack ~= nil and api.Scanner.toolRack.prompt == mockTr)
+mockCb:Destroy()
+
 world.paintSig:Fire()
 check("DrawingImmediate ESP painted markers", world.getPaintDraws() > 0, "draws=" .. world.getPaintDraws())
 world.lp.Idled:Fire()

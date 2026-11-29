@@ -389,6 +389,7 @@ function M.defaultConfig()
 
         -- Fast Sweep Engine (Serpentine Lawnmower Rework)
         auto_sweep        = false,
+        sector_farm       = true,            -- Farmear por Sectores (cuadro a cuadro 16x16 para cobrar Tile Bonus)
         sweep_mode        = "Lawnmower Glide", -- "Lawnmower Glide" | "Smart MoveTo" | "Radius Aura"
         quadrant_first    = true,
         glide_speed       = 115,             -- studs/sec ground sweep speed (40..320)
@@ -409,7 +410,7 @@ function M.defaultConfig()
         dock_interval_s   = 5.0,
 
         -- Auto Upgrades & Shop (Sequential Logical Progression)
-        auto_upgrade      = false,
+        auto_upgrade      = true,
         free_upgrades_1st = true,
         upgrade_priority  = "Income First",  -- "Balanced" | "Income First" | "Sweep Speed" | "Capacity First"
         upgrade_canister  = true,

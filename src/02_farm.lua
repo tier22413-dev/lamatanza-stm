@@ -10,17 +10,21 @@ local function createFarm(Compat, State, Scanner)
     local lastMoonPoll = 0
     local lastStepClock = 0
     local lastSweepRemotePulse = 0
+    local lastDustRescanAt = 0
+    local lastDustRescanOrigin = nil
     local cleanTimestamps = {}
     local holdingMouse = false
     local driveKeyDown = { W = false, A = false, S = false, D = false }
     local vehStuckAnchorPos = nil
     local vehStuckAnchorAt = 0
     local vehReverseUntil = 0
+    local exploreRingIdx = 0
 
-    -- Spatial memory & active serpentine pass state
-    local visitedTiles = {} -- [tileKey] = expireClock
+    -- Spatial memory & active serpentine / sector pass state
+    local visitedTiles = {} -- [tileKey or sectorKey] = expireClock
     local activeQuad = nil
-    local currentJob = nil  -- { tile = tile, waypoints = {Vector3}, wpIdx = int, startCan = number }
+    local currentJob = nil  -- { isSector = bool, sKey = str, minX, maxX, minZ, maxZ, cleanupDone = bool, tile = tile, waypoints = {Vector3}, wpIdx = int, startCan = number }
+    local resumeJob = nil   -- saved mid-square job to resume cleanly after selling at IntakePad!
 
     local VK_MAP = { W = 0x57, A = 0x41, S = 0x53, D = 0x44 }
     local function setDriveKey(letter, down)
@@ -77,8 +81,151 @@ local function createFarm(Compat, State, Scanner)
     function F.resetVisited()
         table.clear(visitedTiles)
         currentJob = nil
+        resumeJob = nil
         activeQuad = nil
+        exploreRingIdx = 0
     end
+
+    local function ensureFreshDust(force)
+        if not Scanner.rescanDustQuick then return end
+        local ws = Compat.service("Workspace")
+        if not ws or not ws:FindFirstChild("DustClient") then return end
+        local now = os.clock()
+        local _, hrp = Scanner.getRootPart()
+        local pos = hrp and hrp.Position or Vector3.zero
+        local movedFar = lastDustRescanOrigin and (pos - lastDustRescanOrigin).Magnitude > 80 or false
+        if force or movedFar or (now - lastDustRescanAt) >= 6.0 or #Scanner.tiles == 0 then
+            lastDustRescanAt = now
+            lastDustRescanOrigin = pos
+            Scanner.rescanDustQuick()
+        end
+    end
+
+    -- Groups live DustWedge/DustRect parts into exact 16x16 grid squares (Economy.units.cellStuds = 16 -> earns Tile Bonus!)
+    local SECTOR_SIZE = 16
+    function F.buildSectorJob(gx, gz, avgY)
+        local minX = gx * SECTOR_SIZE + 1.0
+        local maxX = (gx + 1) * SECTOR_SIZE - 1.0
+        local minZ = gz * SECTOR_SIZE + 1.0
+        local maxZ = (gz + 1) * SECTOR_SIZE - 1.0
+        local lp = Compat.service("Players") and Compat.service("Players").LocalPlayer
+        local broomW = lp and tonumber(lp:GetAttribute("BroomWidth")) or 1.4
+        -- Overlap passes by ~20% so zero dust slivers remain inside the 16x16 square
+        local laneW = math.clamp(broomW * 0.80, 1.8, 4.4)
+
+        local waypoints = {}
+        local rows = math.max(2, math.floor((maxZ - minZ) / laneW) + 1)
+        local segLen = 5.5
+        for r = 0, rows - 1 do
+            local z = minZ + (r / (rows - 1)) * (maxZ - minZ)
+            local leftToRight = (r % 2 == 0)
+            local x0 = leftToRight and minX or maxX
+            local x1 = leftToRight and maxX or minX
+            local distX = math.abs(x1 - x0)
+            local steps = math.max(1, math.ceil(distX / segLen))
+            for s = 0, steps do
+                local alpha = s / steps
+                local x = x0 + (x1 - x0) * alpha
+                table.insert(waypoints, Vector3.new(x, avgY or 2, z))
+            end
+        end
+        return {
+            isSector = true,
+            sKey = string.format("S_%d_%d", gx, gz),
+            label = string.format("S(%d,%d)", gx, gz),
+            gx = gx,
+            gz = gz,
+            minX = gx * SECTOR_SIZE,
+            maxX = (gx + 1) * SECTOR_SIZE,
+            minZ = gz * SECTOR_SIZE,
+            maxZ = (gz + 1) * SECTOR_SIZE,
+            pos = Vector3.new(gx * SECTOR_SIZE + SECTOR_SIZE * 0.5, avgY or 2, gz * SECTOR_SIZE + SECTOR_SIZE * 0.5),
+            waypoints = waypoints,
+            wpIdx = 1,
+            cleanupDone = false,
+            startCan = State.stats.canisterCur,
+        }
+    end
+
+    local function countLiveDustInBox(minX, maxX, minZ, maxZ)
+        local ws = Compat.service("Workspace")
+        local dc = ws and ws:FindFirstChild("DustClient")
+        local leftover = {}
+        local list = dc and dc:GetChildren() or {}
+        for _, inst in ipairs(list) do
+            if inst and inst:IsA("BasePart") then
+                local nm = inst.Name
+                if (nm == "DustWedge" or nm == "DustRect") and inst.Transparency < 0.95 then
+                    local p = inst.Position
+                    if p.Y > -500 and p.X >= minX - 0.5 and p.X <= maxX + 0.5 and p.Z >= minZ - 0.5 and p.Z <= maxZ + 0.5 then
+                        local sz = inst.Size
+                        local isWedge = inst:IsA("WedgePart")
+                        local sx: number = tonumber(isWedge and sz.Z or sz.X) or 0
+                        local sz2: number = tonumber(isWedge and sz.Y or sz.Z) or 0
+                        if math.max(sx, sz2) >= 0.7 then
+                            table.insert(leftover, Vector3.new(p.X, p.Y, p.Z))
+                        end
+                    end
+                end
+            end
+        end
+        return leftover
+    end
+
+    local function pickNextSectorJob()
+        local now = os.clock()
+        ensureFreshDust(false)
+        local _, hrp = Scanner.getRootPart()
+        local origin = hrp and hrp.Position or Vector3.new(1040, 0, 1040)
+
+        local buckets = {}
+        for _, t in ipairs(Scanner.tiles) do
+            if t.part and t.part.Parent then
+                local lp = t.part.Position
+                if lp.Y > -500 and t.part.Transparency < 0.95 then
+                    local gx = math.floor(lp.X / SECTOR_SIZE)
+                    local gz = math.floor(lp.Z / SECTOR_SIZE)
+                    local sKey = string.format("S_%d_%d", gx, gz)
+                    local exp = visitedTiles[sKey]
+                    if not exp or exp <= now then
+                        local b = buckets[sKey]
+                        if not b then
+                            b = { gx = gx, gz = gz, sKey = sKey, count = 0, sumY = 0 }
+                            buckets[sKey] = b
+                        end
+                        b.count = b.count + 1
+                        b.sumY = b.sumY + lp.Y
+                    end
+                end
+            end
+        end
+
+        local best = nil
+        local bestDist = math.huge
+        for _, b in pairs(buckets) do
+            local cx = b.gx * SECTOR_SIZE + SECTOR_SIZE * 0.5
+            local cz = b.gz * SECTOR_SIZE + SECTOR_SIZE * 0.5
+            local dx = cx - origin.X
+            local dz = cz - origin.Z
+            local d = math.sqrt(dx * dx + dz * dz)
+            -- Slight bias for sectors with dense dust so we don't chase single tiny slivers while big dirty squares sit right beside us
+            local scoreDist = d - math.min(b.count, 10) * 1.2
+            if scoreDist < bestDist then
+                bestDist = scoreDist
+                best = b
+            end
+        end
+
+        if not best then return nil end
+        return F.buildSectorJob(best.gx, best.gz, best.sumY / math.max(1, best.count))
+    end
+
+    local EXPLORE_OFFSETS = {
+        Vector3.new(260, 0, 0), Vector3.new(0, 0, 260), Vector3.new(-260, 0, 0), Vector3.new(0, 0, -260),
+        Vector3.new(360, 0, 360), Vector3.new(-360, 0, 360), Vector3.new(-360, 0, -360), Vector3.new(360, 0, -360),
+        Vector3.new(580, 0, 120), Vector3.new(120, 0, 580), Vector3.new(-580, 0, -120), Vector3.new(-120, 0, -580),
+        Vector3.new(800, 0, -400), Vector3.new(-800, 0, 400), Vector3.new(750, 0, 750), Vector3.new(-750, 0, -750),
+    }
 
     function F.getActiveWaypoint()
         if currentJob and currentJob.waypoints then
@@ -637,7 +784,7 @@ local function createFarm(Compat, State, Scanner)
     end
 
     function F.stepOnce(Shop)
-        if not State.running then return end
+        if not State.running or State.shopBusy then return end
         local master = State.cfg.auto_100_moon == true
         local now = os.clock()
         local dt = (lastStepClock > 0) and math.clamp(now - lastStepClock, 0.03, 0.25) or 0.05
@@ -778,15 +925,31 @@ local function createFarm(Compat, State, Scanner)
             end
         end
 
-        -- Deposit check -> Sell @ IntakePad -> Sequential Upgrade -> Return
+        -- Deposit check -> Save exact half-finished sector/tile -> Sell @ IntakePad -> Sequential Upgrade -> Resume EXACT spot!
         local shouldDeposit = (State.cfg.auto_deposit or master)
             and State.stats.canisterPct >= (State.cfg.deposit_pct or 92)
             and (os.clock() - lastDepositAt) >= 1.5
         if shouldDeposit then
+            if currentJob then
+                resumeJob = currentJob
+            end
             F.forceDepositNow()
             if (master or State.cfg.auto_upgrade) and Shop then
                 Compat.setStatus(State, "[FSM] Upgrading (Sequential)...")
                 pcall(Shop.buyUpgradesStep)
+            end
+            -- Restore half-finished square/tile & warp cleanly to the exact saved waypoint!
+            if resumeJob and resumeJob.waypoints and resumeJob.wpIdx <= #resumeJob.waypoints then
+                currentJob = resumeJob
+                resumeJob = nil
+                local wpBack = currentJob.waypoints[currentJob.wpIdx]
+                if wpBack then
+                    F.releaseHold()
+                    placeAtGround(wpBack, currentJob.waypoints[currentJob.wpIdx + 1] or (wpBack + Vector3.new(1, 0, 0)), false)
+                    Compat.setStatus(State, string.format("[RESUME] %s (%d/%d)", currentJob.label or "Sector", currentJob.wpIdx, #currentJob.waypoints))
+                end
+            else
+                resumeJob = nil
             end
             return
         end
@@ -813,37 +976,80 @@ local function createFarm(Compat, State, Scanner)
             return
         end
 
-        -- Validate or pick next tile job
-        if currentJob and (not currentJob.tile or isTileExplicitlyClean(currentJob.tile) or currentJob.wpIdx > #currentJob.waypoints) then
-            if currentJob.tile then
-                local k = currentJob.tile.key or tostring(currentJob.tile.part)
-                visitedTiles[k] = now + 15
-                recordCleanedTile()
+        local ws = Compat.service("Workspace")
+        local useSectorMode = (State.cfg.sector_farm == true) and (ws ~= nil and ws:FindFirstChild("DustClient") ~= nil)
+
+        -- Validate / finish active job
+        if currentJob then
+            if currentJob.isSector then
+                if currentJob.wpIdx > #currentJob.waypoints then
+                    -- Before leaving a 16x16 square, verify if any leftover dust wedges remain inside it!
+                    local leftover = not currentJob.cleanupDone and countLiveDustInBox(currentJob.minX, currentJob.maxX, currentJob.minZ, currentJob.maxZ) or {}
+                    if #leftover > 0 and #leftover <= 18 then
+                        currentJob.cleanupDone = true
+                        for _, lv in ipairs(leftover) do
+                            table.insert(currentJob.waypoints, lv + Vector3.new(-1.5, 0, 0))
+                            table.insert(currentJob.waypoints, lv + Vector3.new(1.5, 0, 0))
+                        end
+                    else
+                        visitedTiles[currentJob.sKey] = now + 35
+                        recordCleanedTile()
+                        currentJob = nil
+                    end
+                end
+            else
+                if not currentJob.tile or isTileExplicitlyClean(currentJob.tile) or currentJob.wpIdx > #currentJob.waypoints then
+                    if currentJob.tile then
+                        local k = currentJob.tile.key or tostring(currentJob.tile.part)
+                        visitedTiles[k] = now + 15
+                        recordCleanedTile()
+                    end
+                    currentJob = nil
+                end
             end
-            currentJob = nil
         end
 
         if not currentJob then
-            local nextTile = pickNextTile()
-            if not nextTile then
-                Scanner.scanWorkspace(false)
-                nextTile = pickNextTile()
-                if not nextTile then
-                    if master and State.stats.canisterCur > 0 and (os.clock() - lastDepositAt) >= 3.0 then
-                        F.forceDepositNow()
-                        if Shop then pcall(Shop.buyUpgradesStep) end
-                    else
-                        Compat.setStatus(State, "Scanning moon dust...")
-                    end
+            if useSectorMode then
+                currentJob = pickNextSectorJob()
+                if not currentJob then
+                    ensureFreshDust(true)
+                    currentJob = pickNextSectorJob()
+                end
+                if not currentJob then
+                    -- Locally clean: roam to next ring on the 2048x2048 Moon so DustPartsRenderer streams fresh dust!
+                    exploreRingIdx = (exploreRingIdx % #EXPLORE_OFFSETS) + 1
+                    local targetRoam = Vector3.new(1040, 5, 1040) + EXPLORE_OFFSETS[exploreRingIdx]
+                    F.releaseHold()
+                    placeAtGround(targetRoam, Vector3.new(1040, 5, 1040), false)
+                    task.wait(0.25)
+                    ensureFreshDust(true)
+                    Compat.setStatus(State, string.format("[EXPLORE] Sector ring %d/%d", exploreRingIdx, #EXPLORE_OFFSETS))
                     return
                 end
+            else
+                local nextTile = pickNextTile()
+                if not nextTile then
+                    Scanner.scanWorkspace(false)
+                    nextTile = pickNextTile()
+                    if not nextTile then
+                        if master and State.stats.canisterCur > 0 and (os.clock() - lastDepositAt) >= 3.0 then
+                            F.forceDepositNow()
+                            if Shop then pcall(Shop.buyUpgradesStep) end
+                        else
+                            Compat.setStatus(State, "Scanning moon dust...")
+                        end
+                        return
+                    end
+                end
+                currentJob = {
+                    tile = nextTile,
+                    label = nextTile.quad,
+                    waypoints = buildTileWaypoints(nextTile),
+                    wpIdx = 1,
+                    startCan = State.stats.canisterCur,
+                }
             end
-            currentJob = {
-                tile = nextTile,
-                waypoints = buildTileWaypoints(nextTile),
-                wpIdx = 1,
-                startCan = State.stats.canisterCur,
-            }
         end
 
         local tile = currentJob.tile
@@ -862,13 +1068,13 @@ local function createFarm(Compat, State, Scanner)
         local glideSpeed = math.max(35, State.cfg.glide_speed or 115)
         local maxStep = math.min(glideSpeed * dt, 10)
 
-        -- Only release & warp across genuine gaps (> 45 studs) so Brush stays held smoothly across neighboring wedges!
+        -- Only release & warp across genuine gaps (> 45 studs) so Brush stays held smoothly across neighboring squares!
         if currentJob.wpIdx == 1 and dist > 45 then
             F.releaseHold()
             local lookInit = wps[2] or (wp + Vector3.new(1, 0, 0) * 4)
             placeAtGround(wp, lookInit, false)
             currentJob.wpIdx = math.min(#wps, 2)
-            Compat.setStatus(State, string.format("[WARP] %s -> dust", tile.quad))
+            Compat.setStatus(State, string.format("[WARP] %s -> dust", currentJob.label or (tile and tile.quad or "Sector")))
             return
         end
 
@@ -894,17 +1100,19 @@ local function createFarm(Compat, State, Scanner)
             end
         end
 
-        Compat.setStatus(State, string.format("[SWEEP] %s (%d/%d)", tile.quad, math.min(currentJob.wpIdx, #wps), #wps))
+        Compat.setStatus(State, string.format("[SWEEP] %s (%d/%d)", currentJob.label or (tile and tile.quad or "Sector"), math.min(currentJob.wpIdx, #wps), #wps))
 
-        -- Touch + learned remote support
-        if State.cfg.use_touch_aura then
-            touchTilesNear(hrp.Position, math.max(10, (State.cfg.aura_radius or 36) * 0.35))
-        else
-            local touchPart = select(1, getTouchOriginPart()) or hrp
-            Compat.fireTouch(touchPart, tile.part)
-            if isTileExplicitlyClean(tile) then
-                recordCleanedTile()
-                currentJob = nil
+        -- Touch + learned remote support (generic / tile mode)
+        if tile then
+            if State.cfg.use_touch_aura then
+                touchTilesNear(hrp.Position, math.max(10, (State.cfg.aura_radius or 36) * 0.35))
+            else
+                local touchPart = select(1, getTouchOriginPart()) or hrp
+                Compat.fireTouch(touchPart, tile.part)
+                if isTileExplicitlyClean(tile) then
+                    recordCleanedTile()
+                    currentJob = nil
+                end
             end
         end
         pulseSweepRemote(prevPos, hrp.Position, tile)
@@ -912,8 +1120,9 @@ local function createFarm(Compat, State, Scanner)
         Scanner.refreshStats(true)
         F.updateTelemetry()
 
-        -- Canister-Delta intelligence: if >=50% through a multi-lane tile and 0 dust gained (while canister has room), skip empty tile!
-        if currentJob and #wps >= 6 and currentJob.wpIdx > math.floor(#wps * 0.55)
+        -- Canister-Delta intelligence (non-sector single-tile fallback only — sector mode completes full 16x16 square!)
+        if not currentJob or currentJob.isSector then return end
+        if #wps >= 6 and currentJob.wpIdx > math.floor(#wps * 0.55)
             and State.stats.canisterPct < 98
             and State.stats.canisterCur <= currentJob.startCan then
             local k = tile.key or tostring(tile.part)

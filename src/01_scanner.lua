@@ -549,6 +549,75 @@ local function createScanner(Compat, State)
         return string.format("Q(%d,%d)", math.floor(pos.X / 48), math.floor(pos.Z / 48))
     end
 
+    local function getPromptWorldPos(prompt)
+        if not prompt then return nil end
+        local par = prompt.Parent
+        if par then
+            if par:IsA("Attachment") and par.WorldPosition then
+                return par.WorldPosition
+            elseif par:IsA("BasePart") then
+                return par.Position
+            elseif par:IsA("Model") and par.PrimaryPart then
+                return par.PrimaryPart.Position
+            end
+        end
+        return nil
+    end
+
+    -- Ultra-fast incremental rescan of DustClient only (<10ms) so newly streamed detail cells & cleared Y=-20000 pieces stay fresh!
+    function S.rescanDustQuick()
+        if not Workspace then return 0 end
+        local dustClient = Workspace:FindFirstChild("DustClient")
+        if not dustClient then return #S.tiles end
+        local _, hrp = S.getRootPart()
+        local origin = hrp and hrp.Position or Vector3.new(1040, 0, 1040)
+        local dList = dustClient:GetChildren()
+        local candidates = {}
+        local seenKeys = {}
+        for idx = 1, #dList do
+            local inst = dList[idx]
+            if inst and inst:IsA("BasePart") then
+                local nm = inst.Name
+                if (nm == "DustWedge" or nm == "DustRect") and inst.Transparency < 0.95 then
+                    local pos = inst.Position
+                    if pos.Y > -500 then
+                        local sz = inst.Size
+                        local isWedge = inst:IsA("WedgePart")
+                        local sx: number = tonumber(isWedge and sz.Z or sz.X) or 0
+                        local sz2: number = tonumber(isWedge and sz.Y or sz.Z) or 0
+                        if math.max(sx, sz2) >= 0.7 then
+                            local k = string.format("%d_%d", math.floor(pos.X / 4), math.floor(pos.Z / 4))
+                            if not seenKeys[k] then
+                                seenKeys[k] = true
+                                table.insert(candidates, {
+                                    part = inst,
+                                    pos = pos,
+                                    sizeX = math.clamp(sx, 2, 24),
+                                    sizeZ = math.clamp(sz2, 2, 24),
+                                    topY = pos.Y,
+                                    key = k,
+                                    quad = computeQuadrantKey(inst),
+                                    golden = inst:GetAttribute("Golden") == true,
+                                    prompt = nil,
+                                    click = nil,
+                                    dist = (pos - origin).Magnitude,
+                                })
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        table.sort(candidates, function(a, b) return a.dist < b.dist end)
+        local out = {}
+        for i = 1, math.min(#candidates, 1200) do
+            out[i] = candidates[i]
+        end
+        S.tiles = out
+        State.stats.dirtyCount = #out
+        return #out
+    end
+
     function S.scanWorkspace(yieldSafe)
         if not Workspace or isScanningWorkspace then return end
         isScanningWorkspace = true
@@ -647,6 +716,17 @@ local function createScanner(Compat, State)
                 for _, inst in ipairs(folder:GetDescendants()) do
                     if inst:IsA("BasePart") then
                         local prompt = inst:FindFirstChildOfClass("ProximityPrompt") or (inst.Parent and inst.Parent:FindFirstChildOfClass("ProximityPrompt"))
+                        if not prompt then
+                            for _, sub in ipairs(inst:GetChildren()) do
+                                if sub:IsA("Attachment") then
+                                    local sp = sub:FindFirstChildOfClass("ProximityPrompt")
+                                    if sp then
+                                        prompt = sp
+                                        break
+                                    end
+                                end
+                            end
+                        end
                         local click = inst:FindFirstChildOfClass("ClickDetector") or (inst.Parent and inst.Parent:FindFirstChildOfClass("ClickDetector"))
                         local hasTouch = inst:FindFirstChildOfClass("TouchTransmitter") ~= nil
                         if prompt or click or hasTouch then
@@ -691,6 +771,17 @@ local function createScanner(Compat, State)
                         local pn = inst.Parent and lowerName(inst.Parent) or ""
                         local combo = pn .. " " .. ln
                         local prompt = inst:FindFirstChildOfClass("ProximityPrompt") or (inst.Parent and inst.Parent:FindFirstChildOfClass("ProximityPrompt"))
+                        if not prompt then
+                            for _, sub in ipairs(inst:GetChildren()) do
+                                if sub:IsA("Attachment") then
+                                    local sp = sub:FindFirstChildOfClass("ProximityPrompt")
+                                    if sp then
+                                        prompt = sp
+                                        break
+                                    end
+                                end
+                            end
+                        end
                         local click = inst:FindFirstChildOfClass("ClickDetector") or (inst.Parent and inst.Parent:FindFirstChildOfClass("ClickDetector"))
                         local hasTouch = inst:FindFirstChildOfClass("TouchTransmitter") ~= nil
 
@@ -727,12 +818,20 @@ local function createScanner(Compat, State)
                                 newBays[bayAttr].prompt = prompt or newBays[bayAttr].prompt
                                 newBays[bayAttr].click = click or newBays[bayAttr].click
                             end
-                        elseif ln == "upgradecomputer" and not foundUpgComp then
-                            foundUpgComp = { part = inst, prompt = prompt, click = click, name = "UpgradeComputer" }
-                            table.insert(newShops, { obj = inst.Parent or inst, part = inst, prompt = prompt, click = click, hasTouch = hasTouch, name = "UpgradeComputer" })
-                        elseif ln == "toolrack" and not foundToolRack then
-                            foundToolRack = { part = inst, prompt = prompt, click = click, name = "ToolRack" }
-                            table.insert(newShops, { obj = inst.Parent or inst, part = inst, prompt = prompt, click = click, hasTouch = hasTouch, name = "ToolRack" })
+                        elseif ln == "upgradecomputer" and (prompt or not foundUpgComp) then
+                            local recPrompt = prompt or inst:FindFirstChildWhichIsA("ProximityPrompt", true)
+                            if recPrompt or not foundUpgComp then
+                                local pPos = getPromptWorldPos(recPrompt) or inst.Position
+                                foundUpgComp = { part = inst, pos = pPos, prompt = recPrompt, click = click, name = "UpgradeComputer" }
+                                table.insert(newShops, { obj = inst.Parent or inst, part = inst, prompt = recPrompt, click = click, hasTouch = hasTouch, name = "UpgradeComputer" })
+                            end
+                        elseif ln == "toolrack" and (prompt or not foundToolRack) then
+                            local recPrompt = prompt or inst:FindFirstChildWhichIsA("ProximityPrompt", true)
+                            if recPrompt or not foundToolRack then
+                                local pPos = getPromptWorldPos(recPrompt) or inst.Position
+                                foundToolRack = { part = inst, pos = pPos, prompt = recPrompt, click = click, name = "ToolRack" }
+                                table.insert(newShops, { obj = inst.Parent or inst, part = inst, prompt = recPrompt, click = click, hasTouch = hasTouch, name = "ToolRack" })
+                            end
                         elseif not isDeco and containsAny(combo, { "dock", "drone", "hive", "mite", "robotstation" }) and (prompt or click or hasTouch) then
                             table.insert(newDocks, {
                                 obj = inst.Parent or inst,
@@ -768,6 +867,36 @@ local function createScanner(Compat, State)
                                     click = click,
                                     dist = (pos - origin).Magnitude,
                                 })
+                            end
+                        end
+                    end
+                end
+            end
+        end
+
+        -- 5) Exact Sweep The Moon ProximityPrompts inside CentralBuilding (UpgradeComputerPrompt, ToolRackPrompt, Bay1..4BillboardPrompt)
+        local cb = Workspace:FindFirstChild("CentralBuilding")
+        if cb then
+            for _, inst in ipairs(cb:GetDescendants()) do
+                if inst:IsA("ProximityPrompt") then
+                    local nm = lowerName(inst)
+                    local pPos = getPromptWorldPos(inst)
+                    if nm == "upgradecomputerprompt" or nm == "upgradecomputerbackprompt" then
+                        if not foundUpgComp or not foundUpgComp.prompt or nm == "upgradecomputerprompt" then
+                            foundUpgComp = { part = inst.Parent, pos = pPos, prompt = inst, name = inst.Name }
+                        end
+                    elseif nm == "toolrackprompt" or string.find(nm, "toolrack_", 1, true) then
+                        if not foundToolRack or not foundToolRack.prompt or nm == "toolrackprompt" then
+                            foundToolRack = { part = inst.Parent, pos = pPos, prompt = inst, name = inst.Name }
+                        end
+                    else
+                        local bNum = nm:match("bay(%d)billboardprompt")
+                        if bNum then
+                            local idx = tonumber(bNum)
+                            if idx then
+                                newBays[idx] = newBays[idx] or {}
+                                newBays[idx].prompt = inst
+                                newBays[idx].promptPos = pPos
                             end
                         end
                     end

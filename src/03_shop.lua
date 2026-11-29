@@ -178,48 +178,84 @@ local function createShop(Compat, State, Scanner)
         return string.format("%s ($%d)%s", top.label, top.price, top.affordable and " [BUY!]" or "")
     end
 
-    local function stepToPartAndOpen(targetObj, openAttrName)
-        if not targetObj or not targetObj.part or not targetObj.part.Parent then return false end
+    local function stepToPartAndOpen(targetObj, openAttrName, screenId, guiName)
+        if not targetObj or (not targetObj.part and not targetObj.pos) then return false end
         local lp = Players and Players.LocalPlayer
+        local pg = Compat.getPlayerGui(lp)
         local _, hrp = Scanner.getRootPart()
         if not hrp or Scanner.getCurrentVehicleSeat() then return false end
-        if openAttrName and lp and lp:GetAttribute(openAttrName) == true then
-            return true
-        end
 
-        local p = targetObj.part.Position
-        local standPos = Vector3.new(p.X, p.Y + Scanner.getStandingHeight(), p.Z)
+        local function isScreenOpen()
+            if openAttrName and lp and lp:GetAttribute(openAttrName) == true then return true end
+            if guiName and pg then
+                local g = pg:FindFirstChild(guiName)
+                if g and g:IsA("ScreenGui") and g.Enabled == true then return true end
+            end
+            return false
+        end
+        if isScreenOpen() then return true end
+
+        -- Stand within <= 2.5 studs of the exact ProximityPrompt Attachment WorldPosition (MaxActivationDistance = 6.0!)
+        local p = targetObj.pos or targetObj.promptPos or (targetObj.part and targetObj.part.Position)
+        if not p then return false end
+        local floorY = 3.2
+        local standPos = Vector3.new(p.X, floorY, p.Z)
         hrp.CFrame = CFrame.new(standPos)
         pcall(function() hrp.AssemblyLinearVelocity = Vector3.zero end)
-        Compat.fireTouch(hrp, targetObj.part)
+        task.wait(0.08)
+
+        if targetObj.part then Compat.fireTouch(hrp, targetObj.part) end
         if targetObj.prompt then Compat.firePrompt(targetObj.prompt) end
         if targetObj.click then Compat.fireClick(targetObj.click) end
 
-        if not openAttrName or not lp then return true end
         local t0 = os.clock()
-        while (os.clock() - t0) < 0.6 and State.running do
-            if lp:GetAttribute(openAttrName) == true then
+        local reprompted = false
+        while (os.clock() - t0) < 0.85 and State.running do
+            if isScreenOpen() then
                 return true
             end
-            if targetObj.prompt then Compat.firePrompt(targetObj.prompt) end
+            if not reprompted and (os.clock() - t0) >= 0.25 and targetObj.prompt then
+                reprompted = true
+                Compat.firePrompt(targetObj.prompt)
+            end
             task.wait(0.08)
         end
-        return lp:GetAttribute(openAttrName) == true
+        -- Last-resort open attempt via UI_OpenScreen if server permits
+        local openRem = Scanner.stmRemotes and Scanner.stmRemotes.uiOpenScreen
+        if not isScreenOpen() and screenId and openRem and openRem:IsA("RemoteEvent") then
+            pcall(function() openRem:FireServer(screenId) end)
+            task.wait(0.15)
+        end
+        return isScreenOpen()
     end
 
-    local function closeActiveGameScreen()
+    local function fireScreenActionRemote(screenId, action, key)
+        local rem = Scanner.stmRemotes and Scanner.stmRemotes.uiScreenAct
+        if rem and rem:IsA("RemoteEvent") then
+            pcall(function() rem:FireServer(screenId, action, key) end)
+            return true
+        end
+        return false
+    end
+
+    local function closeActiveGameScreen(screenId)
+        if screenId then
+            fireScreenActionRemote(screenId, "close", nil)
+        end
         local lp = Players and Players.LocalPlayer
         local pg = Compat.getPlayerGui(lp)
         if not pg then return end
         for _, gui in ipairs(pg:GetChildren()) do
             if gui:IsA("ScreenGui") and gui.Name ~= "LaMatanzaSTM" and gui.Name ~= "AutoSweep" then
-                for _, d in ipairs(gui:GetDescendants()) do
-                    if d:IsA("TextButton") then
-                        local ln = string.lower(d.Name)
-                        local lt = string.lower(d.Text or "")
-                        if ln == "close" or ln == "closebtn" or lt == "x" or lt == "close" then
-                            pcall(triggerGuiButton, d)
-                            return
+                if gui.Enabled then
+                    for _, d in ipairs(gui:GetDescendants()) do
+                        if d:IsA("TextButton") then
+                            local ln = string.lower(d.Name)
+                            local lt = string.lower(d.Text or "")
+                            if ln == "close" or ln == "closebtn" or lt == "x" or lt == "close" then
+                                pcall(triggerGuiButton, d)
+                                return
+                            end
                         end
                     end
                 end
@@ -322,7 +358,7 @@ local function createShop(Compat, State, Scanner)
     function Sh.buyNextBrushNow()
         local _, hrp, hum = Scanner.getRootPart()
         if not hrp or Scanner.getCurrentVehicleSeat() then return false end
-        if not Scanner.toolRack then Scanner.scanWorkspace(false) end
+        if not Scanner.toolRack or not Scanner.toolRack.prompt then Scanner.scanWorkspace(false) end
         local sheet = Scanner.readStatSheet()
         if not sheet.brush or sheet.brush.level >= sheet.brush.maxLevel then return false end
         local avail = math.max(0, (State.stats.cash or 0) - (State.cfg.cash_reserve or 0))
@@ -330,10 +366,15 @@ local function createShop(Compat, State, Scanner)
 
         local saved = hrp.CFrame
         local prevLv = sheet.brush.level
-        if stepToPartAndOpen(Scanner.toolRack, "ToolShopViewOpen") then
+        if stepToPartAndOpen(Scanner.toolRack, "ToolShopViewOpen", "toolShop", "ToolShopView") then
             buyViaSimpleButtonGui({ "buy" })
-            task.wait(0.15)
-            closeActiveGameScreen()
+            task.wait(0.14)
+            local checkMid = Scanner.readStatSheet()
+            if not checkMid.brush or checkMid.brush.level <= prevLv then
+                fireScreenActionRemote("toolShop", "buy", "brush")
+                task.wait(0.16)
+            end
+            closeActiveGameScreen("toolShop")
         end
         hrp.CFrame = saved
         local after = Scanner.readStatSheet()
@@ -366,16 +407,27 @@ local function createShop(Compat, State, Scanner)
         if targetBay.remaining > avail then return false end
 
         local bayParts = Scanner.bays[targetBay.index]
-        local targetObj = bayParts and { part = bayParts.standSpot or bayParts.unloadZone, prompt = bayParts.prompt, click = bayParts.click } or nil
-        if not targetObj or not targetObj.part then return false end
+        local targetObj = bayParts and {
+            part = bayParts.standSpot or bayParts.unloadZone,
+            pos = bayParts.promptPos or (bayParts.standSpot and bayParts.standSpot.Position),
+            prompt = bayParts.prompt,
+            click = bayParts.click,
+        } or nil
+        if not targetObj or not (targetObj.pos or targetObj.part) then return false end
 
         local saved = hrp.CFrame
         local prevTier = targetBay.tier
-        if stepToPartAndOpen(targetObj, nil) then
-            task.wait(0.15)
+        local screenId = "bay" .. tostring(targetBay.index)
+        if stepToPartAndOpen(targetObj, nil, screenId, "BayView") then
+            task.wait(0.14)
             buyViaSimpleButtonGui({ "pay", "buy", "$" })
-            task.wait(0.15)
-            closeActiveGameScreen()
+            task.wait(0.14)
+            local checkMid = Scanner.readBayViews()[targetBay.index]
+            if not checkMid or checkMid.tier <= prevTier then
+                fireScreenActionRemote(screenId, "pay", "pay")
+                task.wait(0.16)
+            end
+            closeActiveGameScreen(screenId)
         end
         hrp.CFrame = saved
         local after = Scanner.readBayViews()[targetBay.index]
@@ -388,185 +440,206 @@ local function createShop(Compat, State, Scanner)
     end
 
     function Sh.buyUpgradesStep()
-        if not State.running then return 0 end
-        Scanner.refreshStats(true)
-        local availableCash = math.max(0, State.stats.cash - (State.cfg.cash_reserve or 0))
-        local bought = 0
-        local lp = Players and Players.LocalPlayer
-        local pg = Compat.getPlayerGui(lp)
+        if not State.running or State.shopBusy then return 0 end
+        State.shopBusy = true
+        local okStep, boughtRes = pcall(function()
+            Scanner.refreshStats(true)
+            local availableCash = math.max(0, State.stats.cash - (State.cfg.cash_reserve or 0))
+            local bought = 0
+            local lp = Players and Players.LocalPlayer
+            local pg = Compat.getPlayerGui(lp)
 
-        -- 1) Live Sweep The Moon Sequential Progression via StatSheets + BayViews
-        local sheet = Scanner.readStatSheet()
-        if next(sheet) ~= nil then
-            local _, hrp = Scanner.getRootPart()
-            local savedPos = hrp and hrp.CFrame or nil
-            local seated = Scanner.getCurrentVehicleSeat() ~= nil
+            -- 1) Live Sweep The Moon Sequential Progression via StatSheets + BayViews
+            local sheet = Scanner.readStatSheet()
+            if next(sheet) ~= nil then
+                local _, hrp = Scanner.getRootPart()
+                local savedPos = hrp and hrp.CFrame or nil
+                local seated = Scanner.getCurrentVehicleSeat() ~= nil
 
-            if not seated then
-                local plan = Sh.getSequentialCandidates()
-                local triedComp = false
-                for _, item in ipairs(plan) do
-                    if bought >= 5 or not State.running then break end
-                    if item.affordable then
-                        if item.screen == "toolShop" and State.cfg.auto_buy_brushes then
-                            if Sh.buyNextBrushNow() then
-                                bought = bought + 1
-                            end
-                        elseif item.screen == "bay" and (State.cfg.auto_buy_vehicles or State.cfg.auto_100_moon) then
-                            if Sh.buyNextVehicleBayNow(item.bayIdx) then
-                                bought = bought + 1
-                            end
-                        elseif item.screen == "upgradeComputer" then
-                            if not Scanner.upgradeComputer then Scanner.scanWorkspace(false) end
-                            if stepToPartAndOpen(Scanner.upgradeComputer, "UpgradesViewOpen") then
-                                triedComp = true
-                                local prevSheet = Scanner.readStatSheet()
-                                local prevLv = prevSheet[item.key] and prevSheet[item.key].level or item.level
-                                if buyViaUpgradesGui(item.key) then
-                                    task.wait(0.12)
-                                    local newSheet = Scanner.readStatSheet()
-                                    local newLv = newSheet[item.key] and newSheet[item.key].level or prevLv
-                                    if newLv > prevLv then
+                if not seated then
+                    local plan = Sh.getSequentialCandidates()
+                    -- Quick short-circuit in memory: only walk/open shops if at least one candidate is affordable!
+                    local hasAffordable = false
+                    for _, item in ipairs(plan) do
+                        if item.affordable then
+                            hasAffordable = true
+                            break
+                        elseif State.cfg.sequential_prog and (item.key == "brush" or item.key == "canister") then
+                            break
+                        end
+                    end
+
+                    if hasAffordable then
+                        local triedComp = false
+                        for _, item in ipairs(plan) do
+                            if bought >= 5 or not State.running then break end
+                            if item.affordable then
+                                if item.screen == "toolShop" and State.cfg.auto_buy_brushes then
+                                    if Sh.buyNextBrushNow() then
                                         bought = bought + 1
-                                        State.stats.upgradesCount = State.stats.upgradesCount + 1
-                                        Compat.setStatus(State, "Upgraded " .. tostring(item.label))
+                                    end
+                                elseif item.screen == "bay" and (State.cfg.auto_buy_vehicles or State.cfg.auto_100_moon) then
+                                    if Sh.buyNextVehicleBayNow(item.bayIdx) then
+                                        bought = bought + 1
+                                    end
+                                elseif item.screen == "upgradeComputer" then
+                                    if not Scanner.upgradeComputer or not Scanner.upgradeComputer.prompt then Scanner.scanWorkspace(false) end
+                                    if stepToPartAndOpen(Scanner.upgradeComputer, "UpgradesViewOpen", "upgradeComputer", "UpgradesView") then
+                                        triedComp = true
+                                        local prevSheet = Scanner.readStatSheet()
+                                        local prevLv = prevSheet[item.key] and prevSheet[item.key].level or item.level
+                                        buyViaUpgradesGui(item.key)
+                                        task.wait(0.12)
+                                        local checkMid = Scanner.readStatSheet()
+                                        if not checkMid[item.key] or checkMid[item.key].level <= prevLv then
+                                            fireScreenActionRemote("upgradeComputer", "buy", item.key)
+                                            task.wait(0.16)
+                                        end
+                                        local newSheet = Scanner.readStatSheet()
+                                        local newLv = newSheet[item.key] and newSheet[item.key].level or prevLv
+                                        if newLv > prevLv then
+                                            bought = bought + 1
+                                            State.stats.upgradesCount = State.stats.upgradesCount + 1
+                                            Compat.setStatus(State, "Upgraded " .. tostring(item.label))
+                                        end
+                                    end
+                                end
+                            elseif State.cfg.sequential_prog then
+                                if item.key == "brush" or item.key == "canister" then
+                                    break
+                                end
+                            end
+                        end
+                        if triedComp then
+                            closeActiveGameScreen("upgradeComputer")
+                        end
+                        if savedPos and hrp and bought > 0 and State.cfg.return_after_sell then
+                            hrp.CFrame = savedPos
+                        end
+                    end
+                end
+            end
+
+            -- 2) Generic / Mock PlayerGui shop button pass (works for already-open GUIs and offline unit tests!)
+            if pg then
+                local ownGui = pg:FindFirstChild("LaMatanzaSTM")
+                local candidates = {}
+                local buyButton = nil
+                for _, desc in ipairs(pg:GetDescendants()) do
+                    if desc.Parent and (not ownGui or not desc:IsDescendantOf(ownGui)) then
+                        if desc:IsA("TextButton") and string.lower(desc.Name) == "buy" then
+                            buyButton = desc
+                        end
+                        if desc:IsA("Frame") and string.sub(desc.Name, 1, 5) == "Node_" then
+                            local nextRing = desc:FindFirstChild("NextRing")
+                            if not nextRing or nextRing.Visible then
+                                local nodeKey = string.lower(desc.Name)
+                                local score = scoreUpgradeText(nodeKey)
+                                if score > 0 then
+                                    local cost = extractCostFromContainer(desc) or 0
+                                    local clickBtn = desc:FindFirstChildWhichIsA("TextButton", true) or desc:FindFirstChildWhichIsA("ImageButton", true)
+                                    if clickBtn and ((cost == 0 and State.cfg.free_upgrades_1st) or (cost <= availableCash)) then
+                                        table.insert(candidates, {
+                                            btn = clickBtn,
+                                            isTreeNode = true,
+                                            cost = cost,
+                                            score = (cost == 0 and State.cfg.free_upgrades_1st) and (1000 + score) or (200 + score),
+                                            name = nodeKey,
+                                        })
+                                    end
+                                end
+                            end
+                        elseif desc:IsA("TextButton") then
+                            local container = desc.Parent
+                            local labelText = string.lower((desc.Name or "") .. " " .. (desc.Text or "") .. " " .. (container.Name or ""))
+                            if string.find(labelText, "upgrade", 1, true)
+                                or string.find(labelText, "buy", 1, true)
+                                or string.find(labelText, "payout", 1, true)
+                                or string.find(labelText, "width", 1, true)
+                                or string.find(labelText, "power", 1, true)
+                                or string.find(labelText, "canister", 1, true)
+                                or string.find(labelText, "tile", 1, true)
+                                or string.find(labelText, "speed", 1, true)
+                                or string.find(labelText, "brush", 1, true) then
+                                local score = scoreUpgradeText(labelText)
+                                if score > 0 then
+                                    local cost = extractCostFromContainer(container) or extractCostFromContainer(desc) or 0
+                                    if (cost == 0 and State.cfg.free_upgrades_1st) or (cost <= availableCash) then
+                                        table.insert(candidates, {
+                                            btn = desc,
+                                            cost = cost,
+                                            score = (cost == 0 and State.cfg.free_upgrades_1st) and (1000 + score) or score,
+                                            name = labelText,
+                                        })
                                     end
                                 end
                             end
                         end
-                    elseif State.cfg.sequential_prog then
-                        -- Wait for cash if top priority sequential item is next (don't waste cash on WalkSpeed/filler!)
-                        if item.key == "brush" or item.key == "canister" then
-                            break
-                        end
                     end
                 end
-                if triedComp then
-                    closeActiveGameScreen()
-                end
-                if savedPos and hrp and bought > 0 and State.cfg.return_after_sell then
-                    hrp.CFrame = savedPos
-                end
-            end
-        end
 
-        -- 2) Generic / Mock PlayerGui shop button pass (works for already-open GUIs and offline unit tests!)
-        if pg then
-            local ownGui = pg:FindFirstChild("LaMatanzaSTM")
-            local candidates = {}
-            local buyButton = nil
-            for _, desc in ipairs(pg:GetDescendants()) do
-                if desc.Parent and (not ownGui or not desc:IsDescendantOf(ownGui)) then
-                    if desc:IsA("TextButton") and string.lower(desc.Name) == "buy" then
-                        buyButton = desc
-                    end
-                    if desc:IsA("Frame") and string.sub(desc.Name, 1, 5) == "Node_" then
-                        local nextRing = desc:FindFirstChild("NextRing")
-                        if not nextRing or nextRing.Visible then
-                            local nodeKey = string.lower(desc.Name)
-                            local score = scoreUpgradeText(nodeKey)
-                            if score > 0 then
-                                local cost = extractCostFromContainer(desc) or 0
-                                local clickBtn = desc:FindFirstChildWhichIsA("TextButton", true) or desc:FindFirstChildWhichIsA("ImageButton", true)
-                                if clickBtn and ((cost == 0 and State.cfg.free_upgrades_1st) or (cost <= availableCash)) then
-                                    table.insert(candidates, {
-                                        btn = clickBtn,
-                                        isTreeNode = true,
-                                        cost = cost,
-                                        score = (cost == 0 and State.cfg.free_upgrades_1st) and (1000 + score) or (200 + score),
-                                        name = nodeKey,
-                                    })
-                                end
+                table.sort(candidates, function(a, b)
+                    if a.score ~= b.score then return a.score > b.score end
+                    return a.cost < b.cost
+                end)
+
+                for _, c in ipairs(candidates) do
+                    if c.cost == 0 or c.cost <= availableCash then
+                        if triggerGuiButton(c.btn) then
+                            if c.isTreeNode and buyButton then
+                                task.wait(0.05)
+                                triggerGuiButton(buyButton)
                             end
-                        end
-                    elseif desc:IsA("TextButton") then
-                        local container = desc.Parent
-                        local labelText = string.lower((desc.Name or "") .. " " .. (desc.Text or "") .. " " .. (container.Name or ""))
-                        if string.find(labelText, "upgrade", 1, true)
-                            or string.find(labelText, "buy", 1, true)
-                            or string.find(labelText, "payout", 1, true)
-                            or string.find(labelText, "width", 1, true)
-                            or string.find(labelText, "power", 1, true)
-                            or string.find(labelText, "canister", 1, true)
-                            or string.find(labelText, "tile", 1, true)
-                            or string.find(labelText, "speed", 1, true)
-                            or string.find(labelText, "brush", 1, true) then
-                            local score = scoreUpgradeText(labelText)
-                            if score > 0 then
-                                local cost = extractCostFromContainer(container) or extractCostFromContainer(desc) or 0
-                                if (cost == 0 and State.cfg.free_upgrades_1st) or (cost <= availableCash) then
-                                    table.insert(candidates, {
-                                        btn = desc,
-                                        cost = cost,
-                                        score = (cost == 0 and State.cfg.free_upgrades_1st) and (1000 + score) or score,
-                                        name = labelText,
-                                    })
-                                end
-                            end
+                            bought = bought + 1
+                            availableCash = math.max(0, availableCash - c.cost)
+                            State.stats.upgradesCount = State.stats.upgradesCount + 1
                         end
                     end
                 end
             end
 
-            table.sort(candidates, function(a, b)
-                if a.score ~= b.score then return a.score > b.score end
-                return a.cost < b.cost
-            end)
-
-            for _, c in ipairs(candidates) do
-                if c.cost == 0 or c.cost <= availableCash then
-                    if triggerGuiButton(c.btn) then
-                        if c.isTreeNode and buyButton then
-                            task.wait(0.05)
-                            triggerGuiButton(buyButton)
+            -- 3) Also fire explicitly learned Upgrade Remote safely if cash allows
+            local rem = State.learned.upgradeRemote
+            if not rem then
+                for _, r in ipairs(Scanner.remotes) do
+                    if r.role == "upgrade" and not string.find(string.lower(r.name), "ui_", 1, true) then
+                        rem = r.inst
+                        break
+                    end
+                end
+            end
+            if rem and (availableCash > 0 or State.cfg.free_upgrades_1st) then
+                local order = priorityTables[State.cfg.upgrade_priority] or priorityTables["Balanced"]
+                pcall(function()
+                    if rem:IsA("RemoteEvent") then
+                        if State.learned.upgradeArgs and #State.learned.upgradeArgs > 0 then
+                            rem:FireServer(table.unpack(State.learned.upgradeArgs))
+                            bought = bought + 1
+                            State.stats.upgradesCount = State.stats.upgradesCount + 1
+                        else
+                            rem:FireServer(order[1] or "payout")
+                            bought = bought + 1
+                            State.stats.upgradesCount = State.stats.upgradesCount + 1
+                        end
+                    elseif rem:IsA("RemoteFunction") then
+                        if State.learned.upgradeArgs and #State.learned.upgradeArgs > 0 then
+                            rem:InvokeServer(table.unpack(State.learned.upgradeArgs))
+                        else
+                            rem:InvokeServer(order[1] or "payout")
                         end
                         bought = bought + 1
-                        availableCash = math.max(0, availableCash - c.cost)
                         State.stats.upgradesCount = State.stats.upgradesCount + 1
                     end
-                end
+                end)
             end
-        end
 
-        -- 3) Also fire explicitly learned Upgrade Remote safely if cash allows
-        local rem = State.learned.upgradeRemote
-        if not rem then
-            for _, r in ipairs(Scanner.remotes) do
-                if r.role == "upgrade" and not string.find(string.lower(r.name), "ui_", 1, true) then
-                    rem = r.inst
-                    break
-                end
+            if bought > 0 then
+                Compat.setStatus(State, string.format("Upgraded (%d)", bought))
             end
-        end
-        if rem and (availableCash > 0 or State.cfg.free_upgrades_1st) then
-            local order = priorityTables[State.cfg.upgrade_priority] or priorityTables["Balanced"]
-            pcall(function()
-                if rem:IsA("RemoteEvent") then
-                    if State.learned.upgradeArgs and #State.learned.upgradeArgs > 0 then
-                        rem:FireServer(table.unpack(State.learned.upgradeArgs))
-                        bought = bought + 1
-                        State.stats.upgradesCount = State.stats.upgradesCount + 1
-                    else
-                        rem:FireServer(order[1] or "payout")
-                        bought = bought + 1
-                        State.stats.upgradesCount = State.stats.upgradesCount + 1
-                    end
-                elseif rem:IsA("RemoteFunction") then
-                    if State.learned.upgradeArgs and #State.learned.upgradeArgs > 0 then
-                        rem:InvokeServer(table.unpack(State.learned.upgradeArgs))
-                    else
-                        rem:InvokeServer(order[1] or "payout")
-                    end
-                    bought = bought + 1
-                    State.stats.upgradesCount = State.stats.upgradesCount + 1
-                end
-            end)
-        end
-
-        if bought > 0 then
-            Compat.setStatus(State, string.format("Upgraded (%d)", bought))
-        end
-        return bought
+            return bought
+        end)
+        State.shopBusy = false
+        return okStep and boughtRes or 0
     end
 
     local function currentPlayerClass()

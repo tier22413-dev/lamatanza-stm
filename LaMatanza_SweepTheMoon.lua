@@ -399,6 +399,7 @@ function M.defaultConfig()
 
         -- Fast Sweep Engine (Serpentine Lawnmower Rework)
         auto_sweep        = false,
+        sector_farm       = true,            -- Farmear por Sectores (cuadro a cuadro 16x16 para cobrar Tile Bonus)
         sweep_mode        = "Lawnmower Glide", -- "Lawnmower Glide" | "Smart MoveTo" | "Radius Aura"
         quadrant_first    = true,
         glide_speed       = 115,             -- studs/sec ground sweep speed (40..320)
@@ -419,7 +420,7 @@ function M.defaultConfig()
         dock_interval_s   = 5.0,
 
         -- Auto Upgrades & Shop (Sequential Logical Progression)
-        auto_upgrade      = false,
+        auto_upgrade      = true,
         free_upgrades_1st = true,
         upgrade_priority  = "Income First",  -- "Balanced" | "Income First" | "Sweep Speed" | "Capacity First"
         upgrade_canister  = true,
@@ -1216,6 +1217,75 @@ local function createScanner(Compat, State)
         return string.format("Q(%d,%d)", math.floor(pos.X / 48), math.floor(pos.Z / 48))
     end
 
+    local function getPromptWorldPos(prompt)
+        if not prompt then return nil end
+        local par = prompt.Parent
+        if par then
+            if par:IsA("Attachment") and par.WorldPosition then
+                return par.WorldPosition
+            elseif par:IsA("BasePart") then
+                return par.Position
+            elseif par:IsA("Model") and par.PrimaryPart then
+                return par.PrimaryPart.Position
+            end
+        end
+        return nil
+    end
+
+    -- Ultra-fast incremental rescan of DustClient only (<10ms) so newly streamed detail cells & cleared Y=-20000 pieces stay fresh!
+    function S.rescanDustQuick()
+        if not Workspace then return 0 end
+        local dustClient = Workspace:FindFirstChild("DustClient")
+        if not dustClient then return #S.tiles end
+        local _, hrp = S.getRootPart()
+        local origin = hrp and hrp.Position or Vector3.new(1040, 0, 1040)
+        local dList = dustClient:GetChildren()
+        local candidates = {}
+        local seenKeys = {}
+        for idx = 1, #dList do
+            local inst = dList[idx]
+            if inst and inst:IsA("BasePart") then
+                local nm = inst.Name
+                if (nm == "DustWedge" or nm == "DustRect") and inst.Transparency < 0.95 then
+                    local pos = inst.Position
+                    if pos.Y > -500 then
+                        local sz = inst.Size
+                        local isWedge = inst:IsA("WedgePart")
+                        local sx: number = tonumber(isWedge and sz.Z or sz.X) or 0
+                        local sz2: number = tonumber(isWedge and sz.Y or sz.Z) or 0
+                        if math.max(sx, sz2) >= 0.7 then
+                            local k = string.format("%d_%d", math.floor(pos.X / 4), math.floor(pos.Z / 4))
+                            if not seenKeys[k] then
+                                seenKeys[k] = true
+                                table.insert(candidates, {
+                                    part = inst,
+                                    pos = pos,
+                                    sizeX = math.clamp(sx, 2, 24),
+                                    sizeZ = math.clamp(sz2, 2, 24),
+                                    topY = pos.Y,
+                                    key = k,
+                                    quad = computeQuadrantKey(inst),
+                                    golden = inst:GetAttribute("Golden") == true,
+                                    prompt = nil,
+                                    click = nil,
+                                    dist = (pos - origin).Magnitude,
+                                })
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        table.sort(candidates, function(a, b) return a.dist < b.dist end)
+        local out = {}
+        for i = 1, math.min(#candidates, 1200) do
+            out[i] = candidates[i]
+        end
+        S.tiles = out
+        State.stats.dirtyCount = #out
+        return #out
+    end
+
     function S.scanWorkspace(yieldSafe)
         if not Workspace or isScanningWorkspace then return end
         isScanningWorkspace = true
@@ -1314,6 +1384,17 @@ local function createScanner(Compat, State)
                 for _, inst in ipairs(folder:GetDescendants()) do
                     if inst:IsA("BasePart") then
                         local prompt = inst:FindFirstChildOfClass("ProximityPrompt") or (inst.Parent and inst.Parent:FindFirstChildOfClass("ProximityPrompt"))
+                        if not prompt then
+                            for _, sub in ipairs(inst:GetChildren()) do
+                                if sub:IsA("Attachment") then
+                                    local sp = sub:FindFirstChildOfClass("ProximityPrompt")
+                                    if sp then
+                                        prompt = sp
+                                        break
+                                    end
+                                end
+                            end
+                        end
                         local click = inst:FindFirstChildOfClass("ClickDetector") or (inst.Parent and inst.Parent:FindFirstChildOfClass("ClickDetector"))
                         local hasTouch = inst:FindFirstChildOfClass("TouchTransmitter") ~= nil
                         if prompt or click or hasTouch then
@@ -1358,6 +1439,17 @@ local function createScanner(Compat, State)
                         local pn = inst.Parent and lowerName(inst.Parent) or ""
                         local combo = pn .. " " .. ln
                         local prompt = inst:FindFirstChildOfClass("ProximityPrompt") or (inst.Parent and inst.Parent:FindFirstChildOfClass("ProximityPrompt"))
+                        if not prompt then
+                            for _, sub in ipairs(inst:GetChildren()) do
+                                if sub:IsA("Attachment") then
+                                    local sp = sub:FindFirstChildOfClass("ProximityPrompt")
+                                    if sp then
+                                        prompt = sp
+                                        break
+                                    end
+                                end
+                            end
+                        end
                         local click = inst:FindFirstChildOfClass("ClickDetector") or (inst.Parent and inst.Parent:FindFirstChildOfClass("ClickDetector"))
                         local hasTouch = inst:FindFirstChildOfClass("TouchTransmitter") ~= nil
 
@@ -1394,12 +1486,20 @@ local function createScanner(Compat, State)
                                 newBays[bayAttr].prompt = prompt or newBays[bayAttr].prompt
                                 newBays[bayAttr].click = click or newBays[bayAttr].click
                             end
-                        elseif ln == "upgradecomputer" and not foundUpgComp then
-                            foundUpgComp = { part = inst, prompt = prompt, click = click, name = "UpgradeComputer" }
-                            table.insert(newShops, { obj = inst.Parent or inst, part = inst, prompt = prompt, click = click, hasTouch = hasTouch, name = "UpgradeComputer" })
-                        elseif ln == "toolrack" and not foundToolRack then
-                            foundToolRack = { part = inst, prompt = prompt, click = click, name = "ToolRack" }
-                            table.insert(newShops, { obj = inst.Parent or inst, part = inst, prompt = prompt, click = click, hasTouch = hasTouch, name = "ToolRack" })
+                        elseif ln == "upgradecomputer" and (prompt or not foundUpgComp) then
+                            local recPrompt = prompt or inst:FindFirstChildWhichIsA("ProximityPrompt", true)
+                            if recPrompt or not foundUpgComp then
+                                local pPos = getPromptWorldPos(recPrompt) or inst.Position
+                                foundUpgComp = { part = inst, pos = pPos, prompt = recPrompt, click = click, name = "UpgradeComputer" }
+                                table.insert(newShops, { obj = inst.Parent or inst, part = inst, prompt = recPrompt, click = click, hasTouch = hasTouch, name = "UpgradeComputer" })
+                            end
+                        elseif ln == "toolrack" and (prompt or not foundToolRack) then
+                            local recPrompt = prompt or inst:FindFirstChildWhichIsA("ProximityPrompt", true)
+                            if recPrompt or not foundToolRack then
+                                local pPos = getPromptWorldPos(recPrompt) or inst.Position
+                                foundToolRack = { part = inst, pos = pPos, prompt = recPrompt, click = click, name = "ToolRack" }
+                                table.insert(newShops, { obj = inst.Parent or inst, part = inst, prompt = recPrompt, click = click, hasTouch = hasTouch, name = "ToolRack" })
+                            end
                         elseif not isDeco and containsAny(combo, { "dock", "drone", "hive", "mite", "robotstation" }) and (prompt or click or hasTouch) then
                             table.insert(newDocks, {
                                 obj = inst.Parent or inst,
@@ -1435,6 +1535,36 @@ local function createScanner(Compat, State)
                                     click = click,
                                     dist = (pos - origin).Magnitude,
                                 })
+                            end
+                        end
+                    end
+                end
+            end
+        end
+
+        -- 5) Exact Sweep The Moon ProximityPrompts inside CentralBuilding (UpgradeComputerPrompt, ToolRackPrompt, Bay1..4BillboardPrompt)
+        local cb = Workspace:FindFirstChild("CentralBuilding")
+        if cb then
+            for _, inst in ipairs(cb:GetDescendants()) do
+                if inst:IsA("ProximityPrompt") then
+                    local nm = lowerName(inst)
+                    local pPos = getPromptWorldPos(inst)
+                    if nm == "upgradecomputerprompt" or nm == "upgradecomputerbackprompt" then
+                        if not foundUpgComp or not foundUpgComp.prompt or nm == "upgradecomputerprompt" then
+                            foundUpgComp = { part = inst.Parent, pos = pPos, prompt = inst, name = inst.Name }
+                        end
+                    elseif nm == "toolrackprompt" or string.find(nm, "toolrack_", 1, true) then
+                        if not foundToolRack or not foundToolRack.prompt or nm == "toolrackprompt" then
+                            foundToolRack = { part = inst.Parent, pos = pPos, prompt = inst, name = inst.Name }
+                        end
+                    else
+                        local bNum = nm:match("bay(%d)billboardprompt")
+                        if bNum then
+                            local idx = tonumber(bNum)
+                            if idx then
+                                newBays[idx] = newBays[idx] or {}
+                                newBays[idx].prompt = inst
+                                newBays[idx].promptPos = pPos
                             end
                         end
                     end
@@ -1807,17 +1937,21 @@ local function createFarm(Compat, State, Scanner)
     local lastMoonPoll = 0
     local lastStepClock = 0
     local lastSweepRemotePulse = 0
+    local lastDustRescanAt = 0
+    local lastDustRescanOrigin = nil
     local cleanTimestamps = {}
     local holdingMouse = false
     local driveKeyDown = { W = false, A = false, S = false, D = false }
     local vehStuckAnchorPos = nil
     local vehStuckAnchorAt = 0
     local vehReverseUntil = 0
+    local exploreRingIdx = 0
 
-    -- Spatial memory & active serpentine pass state
-    local visitedTiles = {} -- [tileKey] = expireClock
+    -- Spatial memory & active serpentine / sector pass state
+    local visitedTiles = {} -- [tileKey or sectorKey] = expireClock
     local activeQuad = nil
-    local currentJob = nil  -- { tile = tile, waypoints = {Vector3}, wpIdx = int, startCan = number }
+    local currentJob = nil  -- { isSector = bool, sKey = str, minX, maxX, minZ, maxZ, cleanupDone = bool, tile = tile, waypoints = {Vector3}, wpIdx = int, startCan = number }
+    local resumeJob = nil   -- saved mid-square job to resume cleanly after selling at IntakePad!
 
     local VK_MAP = { W = 0x57, A = 0x41, S = 0x53, D = 0x44 }
     local function setDriveKey(letter, down)
@@ -1874,8 +2008,151 @@ local function createFarm(Compat, State, Scanner)
     function F.resetVisited()
         table.clear(visitedTiles)
         currentJob = nil
+        resumeJob = nil
         activeQuad = nil
+        exploreRingIdx = 0
     end
+
+    local function ensureFreshDust(force)
+        if not Scanner.rescanDustQuick then return end
+        local ws = Compat.service("Workspace")
+        if not ws or not ws:FindFirstChild("DustClient") then return end
+        local now = os.clock()
+        local _, hrp = Scanner.getRootPart()
+        local pos = hrp and hrp.Position or Vector3.zero
+        local movedFar = lastDustRescanOrigin and (pos - lastDustRescanOrigin).Magnitude > 80 or false
+        if force or movedFar or (now - lastDustRescanAt) >= 6.0 or #Scanner.tiles == 0 then
+            lastDustRescanAt = now
+            lastDustRescanOrigin = pos
+            Scanner.rescanDustQuick()
+        end
+    end
+
+    -- Groups live DustWedge/DustRect parts into exact 16x16 grid squares (Economy.units.cellStuds = 16 -> earns Tile Bonus!)
+    local SECTOR_SIZE = 16
+    function F.buildSectorJob(gx, gz, avgY)
+        local minX = gx * SECTOR_SIZE + 1.0
+        local maxX = (gx + 1) * SECTOR_SIZE - 1.0
+        local minZ = gz * SECTOR_SIZE + 1.0
+        local maxZ = (gz + 1) * SECTOR_SIZE - 1.0
+        local lp = Compat.service("Players") and Compat.service("Players").LocalPlayer
+        local broomW = lp and tonumber(lp:GetAttribute("BroomWidth")) or 1.4
+        -- Overlap passes by ~20% so zero dust slivers remain inside the 16x16 square
+        local laneW = math.clamp(broomW * 0.80, 1.8, 4.4)
+
+        local waypoints = {}
+        local rows = math.max(2, math.floor((maxZ - minZ) / laneW) + 1)
+        local segLen = 5.5
+        for r = 0, rows - 1 do
+            local z = minZ + (r / (rows - 1)) * (maxZ - minZ)
+            local leftToRight = (r % 2 == 0)
+            local x0 = leftToRight and minX or maxX
+            local x1 = leftToRight and maxX or minX
+            local distX = math.abs(x1 - x0)
+            local steps = math.max(1, math.ceil(distX / segLen))
+            for s = 0, steps do
+                local alpha = s / steps
+                local x = x0 + (x1 - x0) * alpha
+                table.insert(waypoints, Vector3.new(x, avgY or 2, z))
+            end
+        end
+        return {
+            isSector = true,
+            sKey = string.format("S_%d_%d", gx, gz),
+            label = string.format("S(%d,%d)", gx, gz),
+            gx = gx,
+            gz = gz,
+            minX = gx * SECTOR_SIZE,
+            maxX = (gx + 1) * SECTOR_SIZE,
+            minZ = gz * SECTOR_SIZE,
+            maxZ = (gz + 1) * SECTOR_SIZE,
+            pos = Vector3.new(gx * SECTOR_SIZE + SECTOR_SIZE * 0.5, avgY or 2, gz * SECTOR_SIZE + SECTOR_SIZE * 0.5),
+            waypoints = waypoints,
+            wpIdx = 1,
+            cleanupDone = false,
+            startCan = State.stats.canisterCur,
+        }
+    end
+
+    local function countLiveDustInBox(minX, maxX, minZ, maxZ)
+        local ws = Compat.service("Workspace")
+        local dc = ws and ws:FindFirstChild("DustClient")
+        local leftover = {}
+        local list = dc and dc:GetChildren() or {}
+        for _, inst in ipairs(list) do
+            if inst and inst:IsA("BasePart") then
+                local nm = inst.Name
+                if (nm == "DustWedge" or nm == "DustRect") and inst.Transparency < 0.95 then
+                    local p = inst.Position
+                    if p.Y > -500 and p.X >= minX - 0.5 and p.X <= maxX + 0.5 and p.Z >= minZ - 0.5 and p.Z <= maxZ + 0.5 then
+                        local sz = inst.Size
+                        local isWedge = inst:IsA("WedgePart")
+                        local sx: number = tonumber(isWedge and sz.Z or sz.X) or 0
+                        local sz2: number = tonumber(isWedge and sz.Y or sz.Z) or 0
+                        if math.max(sx, sz2) >= 0.7 then
+                            table.insert(leftover, Vector3.new(p.X, p.Y, p.Z))
+                        end
+                    end
+                end
+            end
+        end
+        return leftover
+    end
+
+    local function pickNextSectorJob()
+        local now = os.clock()
+        ensureFreshDust(false)
+        local _, hrp = Scanner.getRootPart()
+        local origin = hrp and hrp.Position or Vector3.new(1040, 0, 1040)
+
+        local buckets = {}
+        for _, t in ipairs(Scanner.tiles) do
+            if t.part and t.part.Parent then
+                local lp = t.part.Position
+                if lp.Y > -500 and t.part.Transparency < 0.95 then
+                    local gx = math.floor(lp.X / SECTOR_SIZE)
+                    local gz = math.floor(lp.Z / SECTOR_SIZE)
+                    local sKey = string.format("S_%d_%d", gx, gz)
+                    local exp = visitedTiles[sKey]
+                    if not exp or exp <= now then
+                        local b = buckets[sKey]
+                        if not b then
+                            b = { gx = gx, gz = gz, sKey = sKey, count = 0, sumY = 0 }
+                            buckets[sKey] = b
+                        end
+                        b.count = b.count + 1
+                        b.sumY = b.sumY + lp.Y
+                    end
+                end
+            end
+        end
+
+        local best = nil
+        local bestDist = math.huge
+        for _, b in pairs(buckets) do
+            local cx = b.gx * SECTOR_SIZE + SECTOR_SIZE * 0.5
+            local cz = b.gz * SECTOR_SIZE + SECTOR_SIZE * 0.5
+            local dx = cx - origin.X
+            local dz = cz - origin.Z
+            local d = math.sqrt(dx * dx + dz * dz)
+            -- Slight bias for sectors with dense dust so we don't chase single tiny slivers while big dirty squares sit right beside us
+            local scoreDist = d - math.min(b.count, 10) * 1.2
+            if scoreDist < bestDist then
+                bestDist = scoreDist
+                best = b
+            end
+        end
+
+        if not best then return nil end
+        return F.buildSectorJob(best.gx, best.gz, best.sumY / math.max(1, best.count))
+    end
+
+    local EXPLORE_OFFSETS = {
+        Vector3.new(260, 0, 0), Vector3.new(0, 0, 260), Vector3.new(-260, 0, 0), Vector3.new(0, 0, -260),
+        Vector3.new(360, 0, 360), Vector3.new(-360, 0, 360), Vector3.new(-360, 0, -360), Vector3.new(360, 0, -360),
+        Vector3.new(580, 0, 120), Vector3.new(120, 0, 580), Vector3.new(-580, 0, -120), Vector3.new(-120, 0, -580),
+        Vector3.new(800, 0, -400), Vector3.new(-800, 0, 400), Vector3.new(750, 0, 750), Vector3.new(-750, 0, -750),
+    }
 
     function F.getActiveWaypoint()
         if currentJob and currentJob.waypoints then
@@ -2434,7 +2711,7 @@ local function createFarm(Compat, State, Scanner)
     end
 
     function F.stepOnce(Shop)
-        if not State.running then return end
+        if not State.running or State.shopBusy then return end
         local master = State.cfg.auto_100_moon == true
         local now = os.clock()
         local dt = (lastStepClock > 0) and math.clamp(now - lastStepClock, 0.03, 0.25) or 0.05
@@ -2575,15 +2852,31 @@ local function createFarm(Compat, State, Scanner)
             end
         end
 
-        -- Deposit check -> Sell @ IntakePad -> Sequential Upgrade -> Return
+        -- Deposit check -> Save exact half-finished sector/tile -> Sell @ IntakePad -> Sequential Upgrade -> Resume EXACT spot!
         local shouldDeposit = (State.cfg.auto_deposit or master)
             and State.stats.canisterPct >= (State.cfg.deposit_pct or 92)
             and (os.clock() - lastDepositAt) >= 1.5
         if shouldDeposit then
+            if currentJob then
+                resumeJob = currentJob
+            end
             F.forceDepositNow()
             if (master or State.cfg.auto_upgrade) and Shop then
                 Compat.setStatus(State, "[FSM] Upgrading (Sequential)...")
                 pcall(Shop.buyUpgradesStep)
+            end
+            -- Restore half-finished square/tile & warp cleanly to the exact saved waypoint!
+            if resumeJob and resumeJob.waypoints and resumeJob.wpIdx <= #resumeJob.waypoints then
+                currentJob = resumeJob
+                resumeJob = nil
+                local wpBack = currentJob.waypoints[currentJob.wpIdx]
+                if wpBack then
+                    F.releaseHold()
+                    placeAtGround(wpBack, currentJob.waypoints[currentJob.wpIdx + 1] or (wpBack + Vector3.new(1, 0, 0)), false)
+                    Compat.setStatus(State, string.format("[RESUME] %s (%d/%d)", currentJob.label or "Sector", currentJob.wpIdx, #currentJob.waypoints))
+                end
+            else
+                resumeJob = nil
             end
             return
         end
@@ -2610,37 +2903,80 @@ local function createFarm(Compat, State, Scanner)
             return
         end
 
-        -- Validate or pick next tile job
-        if currentJob and (not currentJob.tile or isTileExplicitlyClean(currentJob.tile) or currentJob.wpIdx > #currentJob.waypoints) then
-            if currentJob.tile then
-                local k = currentJob.tile.key or tostring(currentJob.tile.part)
-                visitedTiles[k] = now + 15
-                recordCleanedTile()
+        local ws = Compat.service("Workspace")
+        local useSectorMode = (State.cfg.sector_farm == true) and (ws ~= nil and ws:FindFirstChild("DustClient") ~= nil)
+
+        -- Validate / finish active job
+        if currentJob then
+            if currentJob.isSector then
+                if currentJob.wpIdx > #currentJob.waypoints then
+                    -- Before leaving a 16x16 square, verify if any leftover dust wedges remain inside it!
+                    local leftover = not currentJob.cleanupDone and countLiveDustInBox(currentJob.minX, currentJob.maxX, currentJob.minZ, currentJob.maxZ) or {}
+                    if #leftover > 0 and #leftover <= 18 then
+                        currentJob.cleanupDone = true
+                        for _, lv in ipairs(leftover) do
+                            table.insert(currentJob.waypoints, lv + Vector3.new(-1.5, 0, 0))
+                            table.insert(currentJob.waypoints, lv + Vector3.new(1.5, 0, 0))
+                        end
+                    else
+                        visitedTiles[currentJob.sKey] = now + 35
+                        recordCleanedTile()
+                        currentJob = nil
+                    end
+                end
+            else
+                if not currentJob.tile or isTileExplicitlyClean(currentJob.tile) or currentJob.wpIdx > #currentJob.waypoints then
+                    if currentJob.tile then
+                        local k = currentJob.tile.key or tostring(currentJob.tile.part)
+                        visitedTiles[k] = now + 15
+                        recordCleanedTile()
+                    end
+                    currentJob = nil
+                end
             end
-            currentJob = nil
         end
 
         if not currentJob then
-            local nextTile = pickNextTile()
-            if not nextTile then
-                Scanner.scanWorkspace(false)
-                nextTile = pickNextTile()
-                if not nextTile then
-                    if master and State.stats.canisterCur > 0 and (os.clock() - lastDepositAt) >= 3.0 then
-                        F.forceDepositNow()
-                        if Shop then pcall(Shop.buyUpgradesStep) end
-                    else
-                        Compat.setStatus(State, "Scanning moon dust...")
-                    end
+            if useSectorMode then
+                currentJob = pickNextSectorJob()
+                if not currentJob then
+                    ensureFreshDust(true)
+                    currentJob = pickNextSectorJob()
+                end
+                if not currentJob then
+                    -- Locally clean: roam to next ring on the 2048x2048 Moon so DustPartsRenderer streams fresh dust!
+                    exploreRingIdx = (exploreRingIdx % #EXPLORE_OFFSETS) + 1
+                    local targetRoam = Vector3.new(1040, 5, 1040) + EXPLORE_OFFSETS[exploreRingIdx]
+                    F.releaseHold()
+                    placeAtGround(targetRoam, Vector3.new(1040, 5, 1040), false)
+                    task.wait(0.25)
+                    ensureFreshDust(true)
+                    Compat.setStatus(State, string.format("[EXPLORE] Sector ring %d/%d", exploreRingIdx, #EXPLORE_OFFSETS))
                     return
                 end
+            else
+                local nextTile = pickNextTile()
+                if not nextTile then
+                    Scanner.scanWorkspace(false)
+                    nextTile = pickNextTile()
+                    if not nextTile then
+                        if master and State.stats.canisterCur > 0 and (os.clock() - lastDepositAt) >= 3.0 then
+                            F.forceDepositNow()
+                            if Shop then pcall(Shop.buyUpgradesStep) end
+                        else
+                            Compat.setStatus(State, "Scanning moon dust...")
+                        end
+                        return
+                    end
+                end
+                currentJob = {
+                    tile = nextTile,
+                    label = nextTile.quad,
+                    waypoints = buildTileWaypoints(nextTile),
+                    wpIdx = 1,
+                    startCan = State.stats.canisterCur,
+                }
             end
-            currentJob = {
-                tile = nextTile,
-                waypoints = buildTileWaypoints(nextTile),
-                wpIdx = 1,
-                startCan = State.stats.canisterCur,
-            }
         end
 
         local tile = currentJob.tile
@@ -2659,13 +2995,13 @@ local function createFarm(Compat, State, Scanner)
         local glideSpeed = math.max(35, State.cfg.glide_speed or 115)
         local maxStep = math.min(glideSpeed * dt, 10)
 
-        -- Only release & warp across genuine gaps (> 45 studs) so Brush stays held smoothly across neighboring wedges!
+        -- Only release & warp across genuine gaps (> 45 studs) so Brush stays held smoothly across neighboring squares!
         if currentJob.wpIdx == 1 and dist > 45 then
             F.releaseHold()
             local lookInit = wps[2] or (wp + Vector3.new(1, 0, 0) * 4)
             placeAtGround(wp, lookInit, false)
             currentJob.wpIdx = math.min(#wps, 2)
-            Compat.setStatus(State, string.format("[WARP] %s -> dust", tile.quad))
+            Compat.setStatus(State, string.format("[WARP] %s -> dust", currentJob.label or (tile and tile.quad or "Sector")))
             return
         end
 
@@ -2691,17 +3027,19 @@ local function createFarm(Compat, State, Scanner)
             end
         end
 
-        Compat.setStatus(State, string.format("[SWEEP] %s (%d/%d)", tile.quad, math.min(currentJob.wpIdx, #wps), #wps))
+        Compat.setStatus(State, string.format("[SWEEP] %s (%d/%d)", currentJob.label or (tile and tile.quad or "Sector"), math.min(currentJob.wpIdx, #wps), #wps))
 
-        -- Touch + learned remote support
-        if State.cfg.use_touch_aura then
-            touchTilesNear(hrp.Position, math.max(10, (State.cfg.aura_radius or 36) * 0.35))
-        else
-            local touchPart = select(1, getTouchOriginPart()) or hrp
-            Compat.fireTouch(touchPart, tile.part)
-            if isTileExplicitlyClean(tile) then
-                recordCleanedTile()
-                currentJob = nil
+        -- Touch + learned remote support (generic / tile mode)
+        if tile then
+            if State.cfg.use_touch_aura then
+                touchTilesNear(hrp.Position, math.max(10, (State.cfg.aura_radius or 36) * 0.35))
+            else
+                local touchPart = select(1, getTouchOriginPart()) or hrp
+                Compat.fireTouch(touchPart, tile.part)
+                if isTileExplicitlyClean(tile) then
+                    recordCleanedTile()
+                    currentJob = nil
+                end
             end
         end
         pulseSweepRemote(prevPos, hrp.Position, tile)
@@ -2709,8 +3047,9 @@ local function createFarm(Compat, State, Scanner)
         Scanner.refreshStats(true)
         F.updateTelemetry()
 
-        -- Canister-Delta intelligence: if >=50% through a multi-lane tile and 0 dust gained (while canister has room), skip empty tile!
-        if currentJob and #wps >= 6 and currentJob.wpIdx > math.floor(#wps * 0.55)
+        -- Canister-Delta intelligence (non-sector single-tile fallback only — sector mode completes full 16x16 square!)
+        if not currentJob or currentJob.isSector then return end
+        if #wps >= 6 and currentJob.wpIdx > math.floor(#wps * 0.55)
             and State.stats.canisterPct < 98
             and State.stats.canisterCur <= currentJob.startCan then
             local k = tile.key or tostring(tile.part)
@@ -2906,48 +3245,84 @@ local function createShop(Compat, State, Scanner)
         return string.format("%s ($%d)%s", top.label, top.price, top.affordable and " [BUY!]" or "")
     end
 
-    local function stepToPartAndOpen(targetObj, openAttrName)
-        if not targetObj or not targetObj.part or not targetObj.part.Parent then return false end
+    local function stepToPartAndOpen(targetObj, openAttrName, screenId, guiName)
+        if not targetObj or (not targetObj.part and not targetObj.pos) then return false end
         local lp = Players and Players.LocalPlayer
+        local pg = Compat.getPlayerGui(lp)
         local _, hrp = Scanner.getRootPart()
         if not hrp or Scanner.getCurrentVehicleSeat() then return false end
-        if openAttrName and lp and lp:GetAttribute(openAttrName) == true then
-            return true
-        end
 
-        local p = targetObj.part.Position
-        local standPos = Vector3.new(p.X, p.Y + Scanner.getStandingHeight(), p.Z)
+        local function isScreenOpen()
+            if openAttrName and lp and lp:GetAttribute(openAttrName) == true then return true end
+            if guiName and pg then
+                local g = pg:FindFirstChild(guiName)
+                if g and g:IsA("ScreenGui") and g.Enabled == true then return true end
+            end
+            return false
+        end
+        if isScreenOpen() then return true end
+
+        -- Stand within <= 2.5 studs of the exact ProximityPrompt Attachment WorldPosition (MaxActivationDistance = 6.0!)
+        local p = targetObj.pos or targetObj.promptPos or (targetObj.part and targetObj.part.Position)
+        if not p then return false end
+        local floorY = 3.2
+        local standPos = Vector3.new(p.X, floorY, p.Z)
         hrp.CFrame = CFrame.new(standPos)
         pcall(function() hrp.AssemblyLinearVelocity = Vector3.zero end)
-        Compat.fireTouch(hrp, targetObj.part)
+        task.wait(0.08)
+
+        if targetObj.part then Compat.fireTouch(hrp, targetObj.part) end
         if targetObj.prompt then Compat.firePrompt(targetObj.prompt) end
         if targetObj.click then Compat.fireClick(targetObj.click) end
 
-        if not openAttrName or not lp then return true end
         local t0 = os.clock()
-        while (os.clock() - t0) < 0.6 and State.running do
-            if lp:GetAttribute(openAttrName) == true then
+        local reprompted = false
+        while (os.clock() - t0) < 0.85 and State.running do
+            if isScreenOpen() then
                 return true
             end
-            if targetObj.prompt then Compat.firePrompt(targetObj.prompt) end
+            if not reprompted and (os.clock() - t0) >= 0.25 and targetObj.prompt then
+                reprompted = true
+                Compat.firePrompt(targetObj.prompt)
+            end
             task.wait(0.08)
         end
-        return lp:GetAttribute(openAttrName) == true
+        -- Last-resort open attempt via UI_OpenScreen if server permits
+        local openRem = Scanner.stmRemotes and Scanner.stmRemotes.uiOpenScreen
+        if not isScreenOpen() and screenId and openRem and openRem:IsA("RemoteEvent") then
+            pcall(function() openRem:FireServer(screenId) end)
+            task.wait(0.15)
+        end
+        return isScreenOpen()
     end
 
-    local function closeActiveGameScreen()
+    local function fireScreenActionRemote(screenId, action, key)
+        local rem = Scanner.stmRemotes and Scanner.stmRemotes.uiScreenAct
+        if rem and rem:IsA("RemoteEvent") then
+            pcall(function() rem:FireServer(screenId, action, key) end)
+            return true
+        end
+        return false
+    end
+
+    local function closeActiveGameScreen(screenId)
+        if screenId then
+            fireScreenActionRemote(screenId, "close", nil)
+        end
         local lp = Players and Players.LocalPlayer
         local pg = Compat.getPlayerGui(lp)
         if not pg then return end
         for _, gui in ipairs(pg:GetChildren()) do
             if gui:IsA("ScreenGui") and gui.Name ~= "LaMatanzaSTM" and gui.Name ~= "AutoSweep" then
-                for _, d in ipairs(gui:GetDescendants()) do
-                    if d:IsA("TextButton") then
-                        local ln = string.lower(d.Name)
-                        local lt = string.lower(d.Text or "")
-                        if ln == "close" or ln == "closebtn" or lt == "x" or lt == "close" then
-                            pcall(triggerGuiButton, d)
-                            return
+                if gui.Enabled then
+                    for _, d in ipairs(gui:GetDescendants()) do
+                        if d:IsA("TextButton") then
+                            local ln = string.lower(d.Name)
+                            local lt = string.lower(d.Text or "")
+                            if ln == "close" or ln == "closebtn" or lt == "x" or lt == "close" then
+                                pcall(triggerGuiButton, d)
+                                return
+                            end
                         end
                     end
                 end
@@ -3050,7 +3425,7 @@ local function createShop(Compat, State, Scanner)
     function Sh.buyNextBrushNow()
         local _, hrp, hum = Scanner.getRootPart()
         if not hrp or Scanner.getCurrentVehicleSeat() then return false end
-        if not Scanner.toolRack then Scanner.scanWorkspace(false) end
+        if not Scanner.toolRack or not Scanner.toolRack.prompt then Scanner.scanWorkspace(false) end
         local sheet = Scanner.readStatSheet()
         if not sheet.brush or sheet.brush.level >= sheet.brush.maxLevel then return false end
         local avail = math.max(0, (State.stats.cash or 0) - (State.cfg.cash_reserve or 0))
@@ -3058,10 +3433,15 @@ local function createShop(Compat, State, Scanner)
 
         local saved = hrp.CFrame
         local prevLv = sheet.brush.level
-        if stepToPartAndOpen(Scanner.toolRack, "ToolShopViewOpen") then
+        if stepToPartAndOpen(Scanner.toolRack, "ToolShopViewOpen", "toolShop", "ToolShopView") then
             buyViaSimpleButtonGui({ "buy" })
-            task.wait(0.15)
-            closeActiveGameScreen()
+            task.wait(0.14)
+            local checkMid = Scanner.readStatSheet()
+            if not checkMid.brush or checkMid.brush.level <= prevLv then
+                fireScreenActionRemote("toolShop", "buy", "brush")
+                task.wait(0.16)
+            end
+            closeActiveGameScreen("toolShop")
         end
         hrp.CFrame = saved
         local after = Scanner.readStatSheet()
@@ -3094,16 +3474,27 @@ local function createShop(Compat, State, Scanner)
         if targetBay.remaining > avail then return false end
 
         local bayParts = Scanner.bays[targetBay.index]
-        local targetObj = bayParts and { part = bayParts.standSpot or bayParts.unloadZone, prompt = bayParts.prompt, click = bayParts.click } or nil
-        if not targetObj or not targetObj.part then return false end
+        local targetObj = bayParts and {
+            part = bayParts.standSpot or bayParts.unloadZone,
+            pos = bayParts.promptPos or (bayParts.standSpot and bayParts.standSpot.Position),
+            prompt = bayParts.prompt,
+            click = bayParts.click,
+        } or nil
+        if not targetObj or not (targetObj.pos or targetObj.part) then return false end
 
         local saved = hrp.CFrame
         local prevTier = targetBay.tier
-        if stepToPartAndOpen(targetObj, nil) then
-            task.wait(0.15)
+        local screenId = "bay" .. tostring(targetBay.index)
+        if stepToPartAndOpen(targetObj, nil, screenId, "BayView") then
+            task.wait(0.14)
             buyViaSimpleButtonGui({ "pay", "buy", "$" })
-            task.wait(0.15)
-            closeActiveGameScreen()
+            task.wait(0.14)
+            local checkMid = Scanner.readBayViews()[targetBay.index]
+            if not checkMid or checkMid.tier <= prevTier then
+                fireScreenActionRemote(screenId, "pay", "pay")
+                task.wait(0.16)
+            end
+            closeActiveGameScreen(screenId)
         end
         hrp.CFrame = saved
         local after = Scanner.readBayViews()[targetBay.index]
@@ -3116,185 +3507,206 @@ local function createShop(Compat, State, Scanner)
     end
 
     function Sh.buyUpgradesStep()
-        if not State.running then return 0 end
-        Scanner.refreshStats(true)
-        local availableCash = math.max(0, State.stats.cash - (State.cfg.cash_reserve or 0))
-        local bought = 0
-        local lp = Players and Players.LocalPlayer
-        local pg = Compat.getPlayerGui(lp)
+        if not State.running or State.shopBusy then return 0 end
+        State.shopBusy = true
+        local okStep, boughtRes = pcall(function()
+            Scanner.refreshStats(true)
+            local availableCash = math.max(0, State.stats.cash - (State.cfg.cash_reserve or 0))
+            local bought = 0
+            local lp = Players and Players.LocalPlayer
+            local pg = Compat.getPlayerGui(lp)
 
-        -- 1) Live Sweep The Moon Sequential Progression via StatSheets + BayViews
-        local sheet = Scanner.readStatSheet()
-        if next(sheet) ~= nil then
-            local _, hrp = Scanner.getRootPart()
-            local savedPos = hrp and hrp.CFrame or nil
-            local seated = Scanner.getCurrentVehicleSeat() ~= nil
+            -- 1) Live Sweep The Moon Sequential Progression via StatSheets + BayViews
+            local sheet = Scanner.readStatSheet()
+            if next(sheet) ~= nil then
+                local _, hrp = Scanner.getRootPart()
+                local savedPos = hrp and hrp.CFrame or nil
+                local seated = Scanner.getCurrentVehicleSeat() ~= nil
 
-            if not seated then
-                local plan = Sh.getSequentialCandidates()
-                local triedComp = false
-                for _, item in ipairs(plan) do
-                    if bought >= 5 or not State.running then break end
-                    if item.affordable then
-                        if item.screen == "toolShop" and State.cfg.auto_buy_brushes then
-                            if Sh.buyNextBrushNow() then
-                                bought = bought + 1
-                            end
-                        elseif item.screen == "bay" and (State.cfg.auto_buy_vehicles or State.cfg.auto_100_moon) then
-                            if Sh.buyNextVehicleBayNow(item.bayIdx) then
-                                bought = bought + 1
-                            end
-                        elseif item.screen == "upgradeComputer" then
-                            if not Scanner.upgradeComputer then Scanner.scanWorkspace(false) end
-                            if stepToPartAndOpen(Scanner.upgradeComputer, "UpgradesViewOpen") then
-                                triedComp = true
-                                local prevSheet = Scanner.readStatSheet()
-                                local prevLv = prevSheet[item.key] and prevSheet[item.key].level or item.level
-                                if buyViaUpgradesGui(item.key) then
-                                    task.wait(0.12)
-                                    local newSheet = Scanner.readStatSheet()
-                                    local newLv = newSheet[item.key] and newSheet[item.key].level or prevLv
-                                    if newLv > prevLv then
+                if not seated then
+                    local plan = Sh.getSequentialCandidates()
+                    -- Quick short-circuit in memory: only walk/open shops if at least one candidate is affordable!
+                    local hasAffordable = false
+                    for _, item in ipairs(plan) do
+                        if item.affordable then
+                            hasAffordable = true
+                            break
+                        elseif State.cfg.sequential_prog and (item.key == "brush" or item.key == "canister") then
+                            break
+                        end
+                    end
+
+                    if hasAffordable then
+                        local triedComp = false
+                        for _, item in ipairs(plan) do
+                            if bought >= 5 or not State.running then break end
+                            if item.affordable then
+                                if item.screen == "toolShop" and State.cfg.auto_buy_brushes then
+                                    if Sh.buyNextBrushNow() then
                                         bought = bought + 1
-                                        State.stats.upgradesCount = State.stats.upgradesCount + 1
-                                        Compat.setStatus(State, "Upgraded " .. tostring(item.label))
+                                    end
+                                elseif item.screen == "bay" and (State.cfg.auto_buy_vehicles or State.cfg.auto_100_moon) then
+                                    if Sh.buyNextVehicleBayNow(item.bayIdx) then
+                                        bought = bought + 1
+                                    end
+                                elseif item.screen == "upgradeComputer" then
+                                    if not Scanner.upgradeComputer or not Scanner.upgradeComputer.prompt then Scanner.scanWorkspace(false) end
+                                    if stepToPartAndOpen(Scanner.upgradeComputer, "UpgradesViewOpen", "upgradeComputer", "UpgradesView") then
+                                        triedComp = true
+                                        local prevSheet = Scanner.readStatSheet()
+                                        local prevLv = prevSheet[item.key] and prevSheet[item.key].level or item.level
+                                        buyViaUpgradesGui(item.key)
+                                        task.wait(0.12)
+                                        local checkMid = Scanner.readStatSheet()
+                                        if not checkMid[item.key] or checkMid[item.key].level <= prevLv then
+                                            fireScreenActionRemote("upgradeComputer", "buy", item.key)
+                                            task.wait(0.16)
+                                        end
+                                        local newSheet = Scanner.readStatSheet()
+                                        local newLv = newSheet[item.key] and newSheet[item.key].level or prevLv
+                                        if newLv > prevLv then
+                                            bought = bought + 1
+                                            State.stats.upgradesCount = State.stats.upgradesCount + 1
+                                            Compat.setStatus(State, "Upgraded " .. tostring(item.label))
+                                        end
+                                    end
+                                end
+                            elseif State.cfg.sequential_prog then
+                                if item.key == "brush" or item.key == "canister" then
+                                    break
+                                end
+                            end
+                        end
+                        if triedComp then
+                            closeActiveGameScreen("upgradeComputer")
+                        end
+                        if savedPos and hrp and bought > 0 and State.cfg.return_after_sell then
+                            hrp.CFrame = savedPos
+                        end
+                    end
+                end
+            end
+
+            -- 2) Generic / Mock PlayerGui shop button pass (works for already-open GUIs and offline unit tests!)
+            if pg then
+                local ownGui = pg:FindFirstChild("LaMatanzaSTM")
+                local candidates = {}
+                local buyButton = nil
+                for _, desc in ipairs(pg:GetDescendants()) do
+                    if desc.Parent and (not ownGui or not desc:IsDescendantOf(ownGui)) then
+                        if desc:IsA("TextButton") and string.lower(desc.Name) == "buy" then
+                            buyButton = desc
+                        end
+                        if desc:IsA("Frame") and string.sub(desc.Name, 1, 5) == "Node_" then
+                            local nextRing = desc:FindFirstChild("NextRing")
+                            if not nextRing or nextRing.Visible then
+                                local nodeKey = string.lower(desc.Name)
+                                local score = scoreUpgradeText(nodeKey)
+                                if score > 0 then
+                                    local cost = extractCostFromContainer(desc) or 0
+                                    local clickBtn = desc:FindFirstChildWhichIsA("TextButton", true) or desc:FindFirstChildWhichIsA("ImageButton", true)
+                                    if clickBtn and ((cost == 0 and State.cfg.free_upgrades_1st) or (cost <= availableCash)) then
+                                        table.insert(candidates, {
+                                            btn = clickBtn,
+                                            isTreeNode = true,
+                                            cost = cost,
+                                            score = (cost == 0 and State.cfg.free_upgrades_1st) and (1000 + score) or (200 + score),
+                                            name = nodeKey,
+                                        })
+                                    end
+                                end
+                            end
+                        elseif desc:IsA("TextButton") then
+                            local container = desc.Parent
+                            local labelText = string.lower((desc.Name or "") .. " " .. (desc.Text or "") .. " " .. (container.Name or ""))
+                            if string.find(labelText, "upgrade", 1, true)
+                                or string.find(labelText, "buy", 1, true)
+                                or string.find(labelText, "payout", 1, true)
+                                or string.find(labelText, "width", 1, true)
+                                or string.find(labelText, "power", 1, true)
+                                or string.find(labelText, "canister", 1, true)
+                                or string.find(labelText, "tile", 1, true)
+                                or string.find(labelText, "speed", 1, true)
+                                or string.find(labelText, "brush", 1, true) then
+                                local score = scoreUpgradeText(labelText)
+                                if score > 0 then
+                                    local cost = extractCostFromContainer(container) or extractCostFromContainer(desc) or 0
+                                    if (cost == 0 and State.cfg.free_upgrades_1st) or (cost <= availableCash) then
+                                        table.insert(candidates, {
+                                            btn = desc,
+                                            cost = cost,
+                                            score = (cost == 0 and State.cfg.free_upgrades_1st) and (1000 + score) or score,
+                                            name = labelText,
+                                        })
                                     end
                                 end
                             end
                         end
-                    elseif State.cfg.sequential_prog then
-                        -- Wait for cash if top priority sequential item is next (don't waste cash on WalkSpeed/filler!)
-                        if item.key == "brush" or item.key == "canister" then
-                            break
-                        end
                     end
                 end
-                if triedComp then
-                    closeActiveGameScreen()
-                end
-                if savedPos and hrp and bought > 0 and State.cfg.return_after_sell then
-                    hrp.CFrame = savedPos
-                end
-            end
-        end
 
-        -- 2) Generic / Mock PlayerGui shop button pass (works for already-open GUIs and offline unit tests!)
-        if pg then
-            local ownGui = pg:FindFirstChild("LaMatanzaSTM")
-            local candidates = {}
-            local buyButton = nil
-            for _, desc in ipairs(pg:GetDescendants()) do
-                if desc.Parent and (not ownGui or not desc:IsDescendantOf(ownGui)) then
-                    if desc:IsA("TextButton") and string.lower(desc.Name) == "buy" then
-                        buyButton = desc
-                    end
-                    if desc:IsA("Frame") and string.sub(desc.Name, 1, 5) == "Node_" then
-                        local nextRing = desc:FindFirstChild("NextRing")
-                        if not nextRing or nextRing.Visible then
-                            local nodeKey = string.lower(desc.Name)
-                            local score = scoreUpgradeText(nodeKey)
-                            if score > 0 then
-                                local cost = extractCostFromContainer(desc) or 0
-                                local clickBtn = desc:FindFirstChildWhichIsA("TextButton", true) or desc:FindFirstChildWhichIsA("ImageButton", true)
-                                if clickBtn and ((cost == 0 and State.cfg.free_upgrades_1st) or (cost <= availableCash)) then
-                                    table.insert(candidates, {
-                                        btn = clickBtn,
-                                        isTreeNode = true,
-                                        cost = cost,
-                                        score = (cost == 0 and State.cfg.free_upgrades_1st) and (1000 + score) or (200 + score),
-                                        name = nodeKey,
-                                    })
-                                end
+                table.sort(candidates, function(a, b)
+                    if a.score ~= b.score then return a.score > b.score end
+                    return a.cost < b.cost
+                end)
+
+                for _, c in ipairs(candidates) do
+                    if c.cost == 0 or c.cost <= availableCash then
+                        if triggerGuiButton(c.btn) then
+                            if c.isTreeNode and buyButton then
+                                task.wait(0.05)
+                                triggerGuiButton(buyButton)
                             end
-                        end
-                    elseif desc:IsA("TextButton") then
-                        local container = desc.Parent
-                        local labelText = string.lower((desc.Name or "") .. " " .. (desc.Text or "") .. " " .. (container.Name or ""))
-                        if string.find(labelText, "upgrade", 1, true)
-                            or string.find(labelText, "buy", 1, true)
-                            or string.find(labelText, "payout", 1, true)
-                            or string.find(labelText, "width", 1, true)
-                            or string.find(labelText, "power", 1, true)
-                            or string.find(labelText, "canister", 1, true)
-                            or string.find(labelText, "tile", 1, true)
-                            or string.find(labelText, "speed", 1, true)
-                            or string.find(labelText, "brush", 1, true) then
-                            local score = scoreUpgradeText(labelText)
-                            if score > 0 then
-                                local cost = extractCostFromContainer(container) or extractCostFromContainer(desc) or 0
-                                if (cost == 0 and State.cfg.free_upgrades_1st) or (cost <= availableCash) then
-                                    table.insert(candidates, {
-                                        btn = desc,
-                                        cost = cost,
-                                        score = (cost == 0 and State.cfg.free_upgrades_1st) and (1000 + score) or score,
-                                        name = labelText,
-                                    })
-                                end
-                            end
+                            bought = bought + 1
+                            availableCash = math.max(0, availableCash - c.cost)
+                            State.stats.upgradesCount = State.stats.upgradesCount + 1
                         end
                     end
                 end
             end
 
-            table.sort(candidates, function(a, b)
-                if a.score ~= b.score then return a.score > b.score end
-                return a.cost < b.cost
-            end)
-
-            for _, c in ipairs(candidates) do
-                if c.cost == 0 or c.cost <= availableCash then
-                    if triggerGuiButton(c.btn) then
-                        if c.isTreeNode and buyButton then
-                            task.wait(0.05)
-                            triggerGuiButton(buyButton)
+            -- 3) Also fire explicitly learned Upgrade Remote safely if cash allows
+            local rem = State.learned.upgradeRemote
+            if not rem then
+                for _, r in ipairs(Scanner.remotes) do
+                    if r.role == "upgrade" and not string.find(string.lower(r.name), "ui_", 1, true) then
+                        rem = r.inst
+                        break
+                    end
+                end
+            end
+            if rem and (availableCash > 0 or State.cfg.free_upgrades_1st) then
+                local order = priorityTables[State.cfg.upgrade_priority] or priorityTables["Balanced"]
+                pcall(function()
+                    if rem:IsA("RemoteEvent") then
+                        if State.learned.upgradeArgs and #State.learned.upgradeArgs > 0 then
+                            rem:FireServer(table.unpack(State.learned.upgradeArgs))
+                            bought = bought + 1
+                            State.stats.upgradesCount = State.stats.upgradesCount + 1
+                        else
+                            rem:FireServer(order[1] or "payout")
+                            bought = bought + 1
+                            State.stats.upgradesCount = State.stats.upgradesCount + 1
+                        end
+                    elseif rem:IsA("RemoteFunction") then
+                        if State.learned.upgradeArgs and #State.learned.upgradeArgs > 0 then
+                            rem:InvokeServer(table.unpack(State.learned.upgradeArgs))
+                        else
+                            rem:InvokeServer(order[1] or "payout")
                         end
                         bought = bought + 1
-                        availableCash = math.max(0, availableCash - c.cost)
                         State.stats.upgradesCount = State.stats.upgradesCount + 1
                     end
-                end
+                end)
             end
-        end
 
-        -- 3) Also fire explicitly learned Upgrade Remote safely if cash allows
-        local rem = State.learned.upgradeRemote
-        if not rem then
-            for _, r in ipairs(Scanner.remotes) do
-                if r.role == "upgrade" and not string.find(string.lower(r.name), "ui_", 1, true) then
-                    rem = r.inst
-                    break
-                end
+            if bought > 0 then
+                Compat.setStatus(State, string.format("Upgraded (%d)", bought))
             end
-        end
-        if rem and (availableCash > 0 or State.cfg.free_upgrades_1st) then
-            local order = priorityTables[State.cfg.upgrade_priority] or priorityTables["Balanced"]
-            pcall(function()
-                if rem:IsA("RemoteEvent") then
-                    if State.learned.upgradeArgs and #State.learned.upgradeArgs > 0 then
-                        rem:FireServer(table.unpack(State.learned.upgradeArgs))
-                        bought = bought + 1
-                        State.stats.upgradesCount = State.stats.upgradesCount + 1
-                    else
-                        rem:FireServer(order[1] or "payout")
-                        bought = bought + 1
-                        State.stats.upgradesCount = State.stats.upgradesCount + 1
-                    end
-                elseif rem:IsA("RemoteFunction") then
-                    if State.learned.upgradeArgs and #State.learned.upgradeArgs > 0 then
-                        rem:InvokeServer(table.unpack(State.learned.upgradeArgs))
-                    else
-                        rem:InvokeServer(order[1] or "payout")
-                    end
-                    bought = bought + 1
-                    State.stats.upgradesCount = State.stats.upgradesCount + 1
-                end
-            end)
-        end
-
-        if bought > 0 then
-            Compat.setStatus(State, string.format("Upgraded (%d)", bought))
-        end
-        return bought
+            return bought
+        end)
+        State.shopBusy = false
+        return okStep and boughtRes or 0
     end
 
     local function currentPlayerClass()
@@ -4338,6 +4750,7 @@ local function createUI(Compat, State, Actions)
     local function buildTabFarm(left, right)
         local gSweep = makeGroupbox(left, "Serpentine Sweep Engine", 1)
         addToggle(gSweep, "Auto Sweep (Lawnmower Fast)", "auto_sweep")
+        addToggle(gSweep, "Por Sectores (Cuadro a Cuadro)", "sector_farm", function() ui.syncAll() end)
         addDropdown(gSweep, "Sweep Mode", "sweep_mode", { "Lawnmower Glide", "Smart MoveTo", "Radius Aura" })
         addToggle(gSweep, "Quadrant First (Tile Bonus)", "quadrant_first")
         addSlider(gSweep, "Glide Speed", "glide_speed", 35, 300, 5, " st/s")
@@ -4433,6 +4846,10 @@ local function createUI(Compat, State, Actions)
         local gAuto = makeGroupbox(left, "Auto 100% Moon (Full Loop)", 1)
         addToggle(gAuto, "AUTO 100% MOON (Farm->Sell->Upg)", "auto_100_moon", function(on)
             ui.toast(on and "Auto 100% Moon STARTED" or "Auto 100% Moon stopped", false)
+        end)
+        addToggle(gAuto, "Por Sectores (Cuadro a Cuadro)", "sector_farm", function(on)
+            ui.syncAll()
+            ui.toast(on and "Modo Sectores: cuadro a cuadro ON" or "Modo libre ON", false)
         end)
         addToggle(gAuto, "Auto Collect ShardDrops", "auto_collect_shards")
         addButton(gAuto, "Collect ShardDrops Now", true, function() Actions.collectShardsNow() end)
