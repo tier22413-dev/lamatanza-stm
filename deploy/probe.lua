@@ -68,22 +68,26 @@ sampleFolder("ShardDrops")
 sampleFolder("BasketHeaps")
 sampleFolder("RobotsLocal")
 sampleFolder("ToolShelf")
+sampleFolder("Vehicles")
 
 if lp then
     local okA, attrs = pcall(function() return lp:GetAttributes() end)
     add("\n-- LocalPlayer Attrs -- " .. (okA and dumpVal(attrs, 1) or "{}"))
 end
 
--- 3) Search & decompile ONLY the client scripts that reference our key remotes
+-- 3) Search & decompile ONLY the client scripts that reference our key remotes & vehicles
 local keywords = {
     "DustRemotes",
     "Strokes",
     "Stroke",
+    "VehicleStroke",
     "EmptyOut_Set",
     "TakeDust_Take",
     "UI_ScreenAction",
     "UI_OpenScreen",
     "ShardDrops",
+    "Vehicles",
+    "MaxSpeed",
 }
 
 if type(decompile) == "function" then
