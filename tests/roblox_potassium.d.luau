@@ -46,3 +46,4 @@ local isrbxactive: any = _g.isrbxactive
 local decompile: any = _g.decompile
 local getscripts: any = _g.getscripts
 local getscriptbytecode: any = _g.getscriptbytecode
+local getgc: any = _g.getgc

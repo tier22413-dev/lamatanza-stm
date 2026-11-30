@@ -184,7 +184,7 @@ local function bootstrap(Modules)
                 local instFps = 1 / dt
                 State.stats.fps = State.stats.fps * 0.9 + instFps * 0.1
             end
-            if State.cfg.sweep_speed_boost or State.cfg.auto_100_moon or State.cfg.speed_enabled or State.cfg.vehicle_boost or State.cfg.fly_enabled or State.cfg.noclip then
+            if State.cfg.sweep_speed_boost or State.cfg.auto_100_moon or State.cfg.speed_enabled or State.cfg.vehicle_boost or State.cfg.vehicle_anti_eject or State.cfg.farm_use_vehicle or State.cfg.fly_enabled or State.cfg.noclip then
                 pcall(PlayerEsp.stepMovement, dt)
             end
 

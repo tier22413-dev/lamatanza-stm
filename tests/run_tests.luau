@@ -113,6 +113,9 @@ mockCar:SetAttribute("Speed", 22)
 mockCar:SetAttribute("Accel", 0.6)
 mockCar:SetAttribute("TurnRate", 1.05)
 mockCar:SetAttribute("Reverse", 0.4)
+mockCar:SetAttribute("HeadReach", 2.5)
+mockCar:SetAttribute("Hover", true)
+mockCar:SetAttribute("HoverState", "hover")
 local mockSeat = world.env.Instance.new("VehicleSeat")
 mockSeat.Name = "DriverSeat"
 mockSeat.Parent = mockCar
@@ -121,6 +124,7 @@ world.hrp.CFrame = world.env.CFrame.new(0, 3, 0)
 world.hum.SeatPart = mockSeat
 api.State.cfg.vehicle_boost = true
 api.State.cfg.vehicle_anti_eject = true
+api.State.cfg.vehicle_safe_sweep = false
 api.State.cfg.vehicle_speed = 150
 api.State.cfg.vehicle_accel = 0.25
 api.State.cfg.vehicle_turn = 1.8
@@ -128,15 +132,30 @@ api.PlayerEsp.stepMovement(0.05)
 check("Native Vehicle Speed/Accel/TurnRate calibrated without ejecting",
     mockCar:GetAttribute("Speed") == 150 and math.abs((mockCar:GetAttribute("Accel") or 0) - 0.25) < 0.01 and math.abs((mockCar:GetAttribute("TurnRate") or 0) - 1.8) < 0.01 and world.hum.SeatPart == mockSeat,
     "spd=" .. tostring(mockCar:GetAttribute("Speed")))
-world.hum.SeatPart = nil
--- Calling stepMovement without pressing Space should immediately re-seat via Vehicle Anti-Eject!
+-- Test Safe Sweep (0 Refused) & Turbo Transit HeadReach guard
+api.State.cfg.vehicle_safe_sweep = true
+api.State.vehCtrl.suppressCarve = true
 api.PlayerEsp.stepMovement(0.05)
-check("Vehicle Anti-Eject re-seats driver after unexpected dismount",
-    world.hum.SeatPart == mockSeat,
-    string.format("seat=%s carPar=%s seatPar=%s dist=%.1f",
-        tostring(world.hum.SeatPart), tostring(mockCar.Parent), tostring(mockSeat.Parent),
-        (mockSeat.Position - world.hrp.Position).Magnitude))
+local turboSpd = mockCar:GetAttribute("Speed")
+local turboReach = mockCar:GetAttribute("HeadReach")
+api.State.vehCtrl.suppressCarve = false
+mockCar:SetAttribute("BudgetDebt", 3.5)
+api.PlayerEsp.stepMovement(0.05)
+local safeSpd = mockCar:GetAttribute("Speed")
+local safeReach = mockCar:GetAttribute("HeadReach")
+check("UFO Turbo Transit vs Safe Sweep 0-Refused guard works",
+    turboSpd == 150 and turboReach == nil and safeSpd < 30 and safeReach == 2.5,
+    string.format("tSpd=%s tReach=%s sSpd=%s sReach=%s", tostring(turboSpd), tostring(turboReach), tostring(safeSpd), tostring(safeReach)))
+-- Test unexpected dismount from > 28 studs away (e.g. 120 studs): must snap back and re-seat!
+world.hum.SeatPart = nil
+world.hrp.CFrame = world.env.CFrame.new(120, 25, 120)
+api.PlayerEsp.stepMovement(0.05)
+check("Vehicle Anti-Eject re-seats driver even >100 studs away",
+    world.hum.SeatPart == mockSeat and (mockSeat.Position - world.hrp.Position).Magnitude < 1,
+    string.format("seat=%s dist=%.1f",
+        tostring(world.hum.SeatPart), (mockSeat.Position - world.hrp.Position).Magnitude))
 api.State.cfg.vehicle_anti_eject = false
+api.PlayerEsp.allowIntentionalExit(0.1)
 world.hum.SeatPart = nil
 -- Test native Sweep The Moon StatSheets sequential priority (ignores walkSpeed, prioritizes Brush/Bag/Money) & Vehicle Steering
 local ReplicatedStorage = world.env.game:GetService("ReplicatedStorage")

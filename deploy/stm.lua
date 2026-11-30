@@ -50,6 +50,34 @@ function M.service(name)
     return M.cloneref(game:GetService(name))
 end
 
+local cachedVehMod = nil
+local lastVehModScan = -99
+
+-- Locates ClientSystems.Vehicles controller table (provides native setDriveOverride / clearDriveOverride / status)
+function M.getVehiclesModule()
+    if type(cachedVehMod) == "table" and type(rawget(cachedVehMod, "setDriveOverride")) == "function" then
+        return cachedVehMod
+    end
+    local now = os.clock()
+    if (now - lastVehModScan) < 2.0 then
+        return nil
+    end
+    lastVehModScan = now
+    if type(getgc) == "function" then
+        local okG, gc = pcall(getgc, true)
+        if okG and type(gc) == "table" then
+            for i = 1, #gc do
+                local v = gc[i]
+                if type(v) == "table" and rawget(v, "name") == "Vehicles" and type(rawget(v, "setDriveOverride")) == "function" then
+                    cachedVehMod = v
+                    return v
+                end
+            end
+        end
+    end
+    return nil
+end
+
 function M.getUiContainers()
     local list = {}
     if type(gethui) == "function" then
@@ -455,9 +483,10 @@ function M.defaultConfig()
         jump_power        = 65,
         vehicle_boost     = true,
         vehicle_anti_eject = true,
-        vehicle_speed     = 65,
-        vehicle_accel     = 0.25,
-        vehicle_turn      = 1.8,
+        vehicle_safe_sweep = true,
+        vehicle_speed     = 120,
+        vehicle_accel     = 0.12,
+        vehicle_turn      = 4.0,
         fly_enabled       = false,
         fly_speed         = 90,
         noclip            = false,
@@ -645,6 +674,12 @@ function M.createState()
         connections = {},
         cleanupFns = {},
         uiApi = nil,
+        seatLocked = false,
+        vehCtrl = {
+            suppressCarve = false,
+            sharpTurn = false,
+            lastRefusedCount = 0,
+        },
     }
 end
 
@@ -1964,6 +1999,8 @@ local function createFarm(Compat, State, Scanner)
     local vehReverseUntil = 0
     local exploreRingIdx = 0
     local visitedBackdrop = {} -- [BasePart] = expireClock
+    local vehUnloading = false
+    local vehReachCache = 2.5
 
     -- Spatial memory & active serpentine / sector pass state
     local visitedTiles = {} -- [tileKey or sectorKey] = expireClock
@@ -1999,6 +2036,33 @@ local function createFarm(Compat, State, Scanner)
         setDriveKey("A", false)
         setDriveKey("S", false)
         setDriveKey("D", false)
+        local vm = Compat.getVehiclesModule and Compat.getVehiclesModule() or nil
+        if vm and type(vm.clearDriveOverride) == "function" then
+            pcall(vm.clearDriveOverride)
+        end
+        if State.vehCtrl then
+            State.vehCtrl.suppressCarve = false
+            State.vehCtrl.sharpTurn = false
+        end
+    end
+
+    local function applyVehicleDrive(throttle, steer)
+        local t = math.clamp(throttle or 0, -1, 1)
+        local s = math.clamp(steer or 0, -1, 1)
+        local vm = Compat.getVehiclesModule and Compat.getVehiclesModule() or nil
+        if vm and type(vm.setDriveOverride) == "function" then
+            setDriveKey("W", false)
+            setDriveKey("A", false)
+            setDriveKey("S", false)
+            setDriveKey("D", false)
+            pcall(vm.setDriveOverride, t, s)
+            return
+        end
+        setDriveKey("W", t > 0)
+        setDriveKey("S", t < 0)
+        -- Roblox VehicleSeat: D = +steer (Right), A = -steer (Left)
+        setDriveKey("D", s > 0.12)
+        setDriveKey("A", s < -0.12)
     end
 
     -- Pure math helper: computes (throttle, steer) from vehicle pos/lookVector -> targetPos
@@ -2035,6 +2099,11 @@ local function createFarm(Compat, State, Scanner)
         activeQuad = nil
         exploreRingIdx = 0
         lastDepositAt = -99
+        vehUnloading = false
+        if State.vehCtrl then
+            State.vehCtrl.suppressCarve = false
+            State.vehCtrl.sharpTurn = false
+        end
     end
 
     function F.shouldTriggerDeposit()
@@ -2621,6 +2690,168 @@ local function createFarm(Compat, State, Scanner)
         return live[1]
     end
 
+    -- Selects dirty tile ahead of vehicle/UFO sweep head so wide beams run straight lanes without tight 180 U-turns
+    local function pickVehicleTarget(headPos, lookVec, now)
+        local fLook = Vector3.new(lookVec.X, 0, lookVec.Z)
+        local hasFwd = fLook.Magnitude > 1e-4
+        local uFwd = hasFwd and fLook.Unit or Vector3.new(0, 0, -1)
+
+        local bestTile, bestScore, bestDist = nil, math.huge, math.huge
+        for _, t in ipairs(Scanner.tiles) do
+            if not isTileExplicitlyClean(t) and isTileCandidate(t, now) and not isInsideBuildingCore(t.pos.X, t.pos.Z) then
+                local flat = Vector3.new(t.pos.X - headPos.X, 0, t.pos.Z - headPos.Z)
+                local d = flat.Magnitude
+                local ang = 0
+                if hasFwd and d > 0.5 then
+                    local dot = math.clamp((flat.X * uFwd.X + flat.Z * uFwd.Z) / d, -1, 1)
+                    ang = math.acos(dot)
+                end
+                local score = d + ang * 26.0
+                if score < bestScore then
+                    bestScore = score
+                    bestTile = t
+                    bestDist = d
+                end
+            end
+        end
+        return bestTile, bestDist
+    end
+
+    local function routeVehicleTarget(fromPos, toPos, isBayZone)
+        if not isBayZone and isInsideBuildingCore(toPos.X, toPos.Z) then
+            return Vector3.new(toPos.X < 1060 and 955 or 1170, toPos.Y, toPos.Z)
+        end
+        -- Route around CentralBuilding if heading to East Bays from West/Interior side
+        if isBayZone and fromPos.X < 1116 and fromPos.Z >= 968 and fromPos.Z <= 1088 then
+            return Vector3.new(1158, toPos.Y, fromPos.Z < 1028 and 956 or 1098)
+        end
+        return toPos
+    end
+
+    local function stepVehicleMode(activeSeat, now)
+        F.releaseHold() -- never hold brush LMB while driving
+        if not State.cfg.farm_use_vehicle then
+            F.releaseDriveKeys()
+            Compat.setStatus(State, "[CAR] Manual drive (AutoFarm Vehicle OFF)")
+            return
+        end
+
+        local vehModel = activeSeat.Parent
+        local root = (vehModel and vehModel:IsA("Model") and vehModel.PrimaryPart) or activeSeat
+        local isHover = vehModel and vehModel:GetAttribute("Hover") == true
+        local hoverState = isHover and vehModel:GetAttribute("HoverState") or nil
+        local tag = isHover and "[UFO]" or "[CAR]"
+
+        -- Wait cleanly while UFO rises (UfoRules.RISE_S = 1.25s) or server transfers network ownership (root.Anchored)
+        if root.Anchored or hoverState == "rising" or hoverState == "landing" then
+            applyVehicleDrive(0, 0)
+            vehStuckAnchorPos = root.Position
+            vehStuckAnchorAt = now
+            if State.vehCtrl then State.vehCtrl.suppressCarve = false end
+            Compat.setStatus(State, tag .. " Hovering / syncing...")
+            return
+        end
+
+        -- Latched unload: stay in UnloadZone until canister actually drains below 1 kg (instead of leaving at threshold edge!)
+        local trigUnload = (vehModel and vehModel:GetAttribute("VehicleFull") == true and not State.stats.isInfiniteBag)
+            or F.shouldTriggerDeposit()
+        if trigUnload then
+            vehUnloading = true
+        elseif vehUnloading then
+            if State.stats.canisterCur <= 1.0 and (not vehModel or vehModel:GetAttribute("VehicleFull") ~= true) then
+                vehUnloading = false
+            end
+        end
+
+        if vehUnloading then
+            if State.vehCtrl then
+                State.vehCtrl.suppressCarve = true
+                State.vehCtrl.sharpTurn = false
+            end
+            local bayNum = vehModel and tonumber(vehModel:GetAttribute("Bay")) or nil
+            local zone = (bayNum and Scanner.bays[bayNum] and Scanner.bays[bayNum].unloadZone) or nil
+            if not zone and #Scanner.vehicleUploads > 0 then
+                zone = Scanner.vehicleUploads[1].part
+            end
+            if zone and zone.Parent then
+                local navTarget = routeVehicleTarget(root.Position, zone.Position, true)
+                local directDist = (Vector3.new(zone.Position.X - root.Position.X, 0, zone.Position.Z - root.Position.Z)).Magnitude
+                if directDist <= 9 then
+                    applyVehicleDrive(0, 0)
+                    vehStuckAnchorPos = root.Position
+                    vehStuckAnchorAt = now
+                    Compat.setStatus(State, string.format("%s Unloading Bay%s (%.0f kg)...", tag, tostring(bayNum or ""), State.stats.canisterCur))
+                else
+                    local throttle, steer = F.computeVehicleSteer(root.Position, root.CFrame.LookVector, navTarget)
+                    applyVehicleDrive(throttle, steer)
+                    Compat.setStatus(State, string.format("%s -> Bay%s Unload (%.0fst)", tag, tostring(bayNum or ""), directDist))
+                end
+            else
+                applyVehicleDrive(0, 0)
+                Compat.setStatus(State, tag .. " Full — Bay UnloadZone not found")
+            end
+            return
+        end
+
+        local hrAttr = vehModel and vehModel:GetAttribute("HeadReach")
+        if type(hrAttr) == "number" then vehReachCache = hrAttr end
+        local headReach = vehReachCache or 2.5
+        local headWidth = (vehModel and tonumber(vehModel:GetAttribute("HeadWidth"))) or 10
+        local headPos = root.Position + root.CFrame.LookVector * headReach
+
+        ensureFreshDust(false)
+        local targetTile, headDist = pickVehicleTarget(headPos, root.CFrame.LookVector, now)
+        if not targetTile then
+            ensureFreshDust(true)
+            targetTile, headDist = pickVehicleTarget(headPos, root.CFrame.LookVector, now)
+        end
+
+        local driveTargetPos = targetTile and targetTile.pos or nil
+        if not driveTargetPos then
+            driveTargetPos = select(1, findNextDustBackdropPos(root.Position))
+        end
+        if not driveTargetPos then
+            exploreRingIdx = (exploreRingIdx % #EXPLORE_GRID) + 1
+            driveTargetPos = EXPLORE_GRID[exploreRingIdx]
+        end
+        driveTargetPos = routeVehicleTarget(root.Position, driveTargetPos, false)
+
+        -- Turbo transit across empty floor / DustBackdrop jumps vs Safe Sweep speed when actively over dirt!
+        local onDirtyPatch = targetTile ~= nil and headDist <= 42
+        if State.vehCtrl then
+            State.vehCtrl.suppressCarve = not onDirtyPatch
+        end
+
+        -- Stuck recovery (paused while stopped/handover/hovering; backs up & turns away cleanly)
+        if not vehStuckAnchorPos or (root.Position - vehStuckAnchorPos).Magnitude > 1.8 then
+            vehStuckAnchorPos = root.Position
+            vehStuckAnchorAt = now
+        elseif (now - vehStuckAnchorAt) > 2.2 then
+            vehReverseUntil = now + 0.65
+            vehStuckAnchorAt = now
+        end
+
+        if now < vehReverseUntil then
+            applyVehicleDrive(-1, 1)
+            Compat.setStatus(State, tag .. " Reversing / unstuck...")
+            return
+        end
+
+        local throttle, steer, dist = F.computeVehicleSteer(root.Position, root.CFrame.LookVector, driveTargetPos)
+        if State.vehCtrl then
+            State.vehCtrl.sharpTurn = math.abs(steer) > 0.45
+        end
+        applyVehicleDrive(throttle, steer)
+
+        local modeLabel = onDirtyPatch and "Sweeping" or "Turbo"
+        Compat.setStatus(State, string.format("%s %s %s (%.0fst)", tag, modeLabel, targetTile and targetTile.quad or "Moon", headDist < math.huge and headDist or dist))
+
+        if targetTile and (isTileExplicitlyClean(targetTile) or headDist <= math.max(4.5, headWidth * 0.42)) then
+            local k = targetTile.key or tostring(targetTile.part)
+            visitedTiles[k] = now + 45
+        end
+    end
+
     local function touchTilesNear(centerPos, radius)
         local primaryTouch, secondaryTouch = getTouchOriginPart()
         if not primaryTouch then return 0 end
@@ -2897,113 +3128,52 @@ local function createFarm(Compat, State, Scanner)
         Scanner.refreshStats(false)
         F.updateTelemetry()
 
-        -- Vehicle AutoFarm (drives autonomously with calibrated speed/accel/turn, unloads at Bay, 0 ejects!)
+        -- Vehicle / UFO AutoFarm (drives via Vehicles.setDriveOverride, keeps Anti-Eject locked across ticks)
         local activeSeat = Scanner.getCurrentVehicleSeat()
         if activeSeat then
-            F.releaseHold() -- never hold LMB while driving
-            if not State.cfg.farm_use_vehicle then
-                F.releaseDriveKeys()
-                Compat.setStatus(State, "[CAR] Manual drive (AutoFarm Vehicle OFF)")
-                return
-            end
-            local vehModel = activeSeat.Parent
-            local root = (vehModel and vehModel:IsA("Model") and vehModel.PrimaryPart) or activeSeat
-            local needUnload = (vehModel and vehModel:GetAttribute("VehicleFull") == true and not State.stats.isInfiniteBag)
-                or F.shouldTriggerDeposit()
-            local bayNum = vehModel and tonumber(vehModel:GetAttribute("Bay")) or nil
-
-            if needUnload then
-                local zone = (bayNum and Scanner.bays[bayNum] and Scanner.bays[bayNum].unloadZone) or nil
-                if not zone and #Scanner.vehicleUploads > 0 then
-                    zone = Scanner.vehicleUploads[1].part
-                end
-                if zone and zone.Parent then
-                    local throttle, steer, dist = F.computeVehicleSteer(root.Position, root.CFrame.LookVector, zone.Position)
-                    if dist <= 8 then
-                        F.releaseDriveKeys()
-                        Compat.setStatus(State, string.format("[CAR] Unloading Bay%s (%.0f kg)...", tostring(bayNum or ""), State.stats.canisterCur))
-                    else
-                        setDriveKey("W", throttle > 0)
-                        setDriveKey("S", throttle < 0)
-                        -- Roblox VehicleSeat: D = +steer (Right), A = -steer (Left)
-                        setDriveKey("D", steer > 0.12)
-                        setDriveKey("A", steer < -0.12)
-                        Compat.setStatus(State, string.format("[CAR] Driving -> Bay%s Unload (%.0fst)", tostring(bayNum or ""), dist))
-                    end
-                else
-                    F.releaseDriveKeys()
-                    Compat.setStatus(State, "[CAR] Full — Bay UnloadZone not found")
-                end
-                return
-            end
-
-            -- Auto-drive toward nearest active DustWedge/DustRect target (fresh rescan + DustBackdrop explore!)
-            ensureFreshDust(false)
-            local targetTile = pickNextTile()
-            if not targetTile then
-                ensureFreshDust(true)
-                targetTile = pickNextTile()
-            end
-            local driveTargetPos = targetTile and targetTile.pos or nil
-            if not driveTargetPos then
-                driveTargetPos = select(1, findNextDustBackdropPos(root.Position))
-            end
-            if not driveTargetPos then
-                exploreRingIdx = (exploreRingIdx % #EXPLORE_GRID) + 1
-                driveTargetPos = EXPLORE_GRID[exploreRingIdx]
-            end
-
-            -- Avoid driving straight through CentralBuilding walls when sweeping
-            if isInsideBuildingCore(driveTargetPos.X, driveTargetPos.Z) then
-                driveTargetPos = Vector3.new(driveTargetPos.X < 1060 and 955 or 1170, driveTargetPos.Y, driveTargetPos.Z)
-            end
-
-            -- Check stuck recovery (if < 1.8 studs moved in 2.2s while driving)
-            if not vehStuckAnchorPos or (root.Position - vehStuckAnchorPos).Magnitude > 1.8 then
-                vehStuckAnchorPos = root.Position
-                vehStuckAnchorAt = now
-            elseif (now - vehStuckAnchorAt) > 2.2 then
-                vehReverseUntil = now + 0.70
-                vehStuckAnchorAt = now
-            end
-
-            if now < vehReverseUntil then
-                setDriveKey("W", false)
-                setDriveKey("S", true)
-                setDriveKey("D", true)
-                setDriveKey("A", false)
-                Compat.setStatus(State, "[CAR] Reversing / unstuck...")
-                return
-            end
-
-            local throttle, steer, dist = F.computeVehicleSteer(root.Position, root.CFrame.LookVector, driveTargetPos)
-            setDriveKey("W", throttle > 0)
-            setDriveKey("S", throttle < 0)
-            setDriveKey("D", steer > 0.12)
-            setDriveKey("A", steer < -0.12)
-            Compat.setStatus(State, string.format("[CAR] Sweeping %s (%.0fst)", targetTile and targetTile.quad or "Moon", dist))
-            if dist <= 12 and targetTile then
-                local k = targetTile.key or tostring(targetTile.part)
-                visitedTiles[k] = now + 180
-            end
+            stepVehicleMode(activeSeat, now)
+            return
+        elseif State.cfg.farm_use_vehicle and State.seatLocked then
+            -- Re-seating in progress via Anti-Eject: NEVER run foot teleports during 1-frame drop!
+            F.releaseHold()
             return
         else
+            vehUnloading = false
             F.releaseDriveKeys()
-            -- Optional Auto-Enter unlocked Bay Vehicle on foot when farm_use_vehicle & auto_enter_vehicle are ON
-            if (State.cfg.auto_enter_vehicle) and State.cfg.farm_use_vehicle then
+            -- Auto-Enter highest-tier unlocked Bay Vehicle on foot when enabled
+            if State.cfg.auto_enter_vehicle and State.cfg.farm_use_vehicle then
                 local ws = Compat.service("Workspace")
                 local vf = ws and ws:FindFirstChild("Vehicles")
                 if vf then
+                    local lp = Compat.service("Players") and Compat.service("Players").LocalPlayer
+                    local myId = lp and lp.UserId or -1
+                    local bestDs, bestTier = nil, -1
                     for _, vm in ipairs(vf:GetChildren()) do
-                        local ds = vm:FindFirstChild("DriverSeat")
-                        if ds and ds:IsA("VehicleSeat") and not ds.Occupant then
-                            local _, hrp0, hum0 = Scanner.getRootPart()
-                            if hrp0 and hum0 then
-                                F.releaseHold()
-                                hrp0.CFrame = ds.CFrame * CFrame.new(0, 2, 0)
-                                pcall(function() ds:Sit(hum0) end)
-                                return
+                        local drv = tonumber(vm:GetAttribute("Driver")) or 0
+                        if drv == 0 or drv == myId then
+                            local ds = vm:FindFirstChild("DriverSeat") or vm:FindFirstChildWhichIsA("VehicleSeat", true)
+                            if ds and ds:IsA("VehicleSeat") and not ds.Occupant then
+                                local tier = tonumber(vm:GetAttribute("Tier")) or 0
+                                if tier > bestTier then
+                                    bestTier = tier
+                                    bestDs = ds
+                                end
                             end
+                        end
+                    end
+                    if bestDs then
+                        local _, hrp0, hum0 = Scanner.getRootPart()
+                        if hrp0 and hum0 then
+                            F.releaseHold()
+                            hrp0.CFrame = bestDs.CFrame
+                            pcall(function()
+                                hrp0.AssemblyLinearVelocity = Vector3.zero
+                                hrp0.AssemblyAngularVelocity = Vector3.zero
+                                bestDs.Disabled = false
+                                hum0.Jump = false
+                                bestDs:Sit(hum0)
+                            end)
+                            return
                         end
                     end
                 end
@@ -3981,22 +4151,163 @@ local function createPlayerEsp(Compat, State, Scanner)
     local settingSpeedGuard = false
     local lastSeat = nil
     local intentionalExitUntil = 0
-    local vehicleOrigAttrs = {} -- [Model] = { Speed = num, Accel = num, TurnRate = num, Reverse = num }
+    local spaceHeldSince = nil
+    local debtBackoffUntil = 0
+    local seatNoclipParts = {}
+    local boundSeatHum = nil
+    local seatJumpConn = nil
+    local seatSeatedConn = nil
+    local vehicleOrigAttrs = {} -- [Model] = { Speed = num, Accel = num, TurnRate = num, Reverse = num, HeadReach = num }
 
-    local function applyVehicleModelBoost(vehModel, enable)
+    local function setSeatedCharNoclip(char, active)
+        if active and char then
+            for _, p in ipairs(char:GetDescendants()) do
+                if p:IsA("BasePart") and p.CanCollide then
+                    seatNoclipParts[p] = true
+                    pcall(function() p.CanCollide = false end)
+                end
+            end
+        elseif next(seatNoclipParts) ~= nil then
+            for p, _ in pairs(seatNoclipParts) do
+                if p and p.Parent then
+                    pcall(function() p.CanCollide = true end)
+                end
+            end
+            table.clear(seatNoclipParts)
+        end
+    end
+
+    local function setJumpStatesLocked(hum, locked)
+        if not hum then return end
+        pcall(function()
+            if Enum and Enum.HumanoidStateType then
+                local st = Enum.HumanoidStateType
+                hum:SetStateEnabled(st.Jumping, not locked)
+                hum:SetStateEnabled(st.FallingDown, not locked)
+                hum:SetStateEnabled(st.Ragdoll, not locked)
+                hum:SetStateEnabled(st.GettingUp, not locked)
+                hum:SetStateEnabled(st.PlatformStanding, not locked)
+            end
+            if locked then
+                hum.Jump = false
+            end
+        end)
+    end
+
+    local function forceReseat(hrp, hum, seat)
+        if not hrp or not hum or not seat or not seat.Parent then return false end
+        setJumpStatesLocked(hum, true)
+        pcall(function()
+            seat.Disabled = false
+            hrp.CFrame = seat.CFrame
+            hrp.AssemblyLinearVelocity = Vector3.zero
+            hrp.AssemblyAngularVelocity = Vector3.zero
+            hum.Jump = false
+            seat:Sit(hum)
+        end)
+        return true
+    end
+
+    local function ensureSeatHooks(hum)
+        if hum == boundSeatHum then return end
+        if seatJumpConn then
+            pcall(function() seatJumpConn:Disconnect() end)
+            seatJumpConn = nil
+        end
+        if seatSeatedConn then
+            pcall(function() seatSeatedConn:Disconnect() end)
+            seatSeatedConn = nil
+        end
+        boundSeatHum = hum
+        if hum and type(hum.GetPropertyChangedSignal) == "function" then
+            local okJ, sigJ = pcall(function() return hum:GetPropertyChangedSignal("Jump") end)
+            if okJ and sigJ then
+                seatJumpConn = sigJ:Connect(function()
+                    if not State.running or not State.cfg.vehicle_anti_eject then return end
+                    if lastSeat and os.clock() > intentionalExitUntil and not spaceHeldSince and hum.Jump then
+                        setJumpStatesLocked(hum, true)
+                    end
+                end)
+                Compat.trackConn(State, seatJumpConn)
+            end
+        end
+        if hum and hum.Seated then
+            seatSeatedConn = hum.Seated:Connect(function(active)
+                if active or not State.running or not State.cfg.vehicle_anti_eject then return end
+                if not lastSeat or not lastSeat.Parent or not lastSeat.Parent.Parent then return end
+                if os.clock() <= intentionalExitUntil then return end
+                if spaceHeldSince and (os.clock() - spaceHeldSince) >= 0.55 then return end
+                local _, r = Scanner.getRootPart()
+                if r then
+                    forceReseat(r, hum, lastSeat)
+                    task.defer(function()
+                        if State.running and State.cfg.vehicle_anti_eject and lastSeat and lastSeat.Parent and os.clock() > intentionalExitUntil then
+                            if not Scanner.getCurrentVehicleSeat() then
+                                local _, r2, h2 = Scanner.getRootPart()
+                                if r2 and h2 then forceReseat(r2, h2, lastSeat) end
+                            end
+                        end
+                    end)
+                end
+            end)
+            Compat.trackConn(State, seatSeatedConn)
+        end
+    end
+
+    function PE.allowIntentionalExit(dur)
+        intentionalExitUntil = os.clock() + (dur or 1.8)
+        lastSeat = nil
+        State.seatLocked = false
+        local _, _, hum = Scanner.getRootPart()
+        if hum then setJumpStatesLocked(hum, false) end
+        setSeatedCharNoclip(nil, false)
+    end
+
+    local function applyVehicleModelBoost(vehModel, enable, isSeated)
         if not vehModel or not vehModel:IsA("Model") then return end
         if enable then
             if not vehicleOrigAttrs[vehModel] then
                 vehicleOrigAttrs[vehModel] = {
-                    Speed    = vehModel:GetAttribute("Speed"),
-                    Accel    = vehModel:GetAttribute("Accel"),
-                    TurnRate = vehModel:GetAttribute("TurnRate"),
-                    Reverse  = vehModel:GetAttribute("Reverse"),
+                    Speed     = vehModel:GetAttribute("Speed"),
+                    Accel     = vehModel:GetAttribute("Accel"),
+                    TurnRate  = vehModel:GetAttribute("TurnRate"),
+                    Reverse   = vehModel:GetAttribute("Reverse"),
+                    HeadReach = vehModel:GetAttribute("HeadReach"),
                 }
             end
-            local targetSpd  = math.clamp(tonumber(State.cfg.vehicle_speed) or 65, 16, 300)
-            local targetAcc  = math.clamp(tonumber(State.cfg.vehicle_accel) or 0.25, 0.05, 2.0)
-            local targetTurn = math.clamp(tonumber(State.cfg.vehicle_turn) or 1.8, 0.4, 5.0)
+            local orig = vehicleOrigAttrs[vehModel]
+            local cfgSpd     = math.clamp(tonumber(State.cfg.vehicle_speed) or 120, 16, 300)
+            local targetAcc  = math.clamp(tonumber(State.cfg.vehicle_accel) or 0.12, 0.04, 1.5)
+            local targetTurn = math.clamp(tonumber(State.cfg.vehicle_turn) or 4.0, 0.6, 8.0)
+
+            local targetSpd = cfgSpd
+            local desiredHeadReach = orig.HeadReach
+
+            if isSeated then
+                if State.vehCtrl and State.vehCtrl.suppressCarve then
+                    -- Suppress HeadReach while rocketing across empty ground/Bay so 0 server credit/BudgetDebt is wasted
+                    desiredHeadReach = nil
+                    targetSpd = cfgSpd
+                elseif State.cfg.vehicle_safe_sweep then
+                    local lp = Players and Players.LocalPlayer
+                    local origSpd = tonumber(orig.Speed) or 24
+                    local passMult = (lp and lp:GetAttribute("Pass_FAST_VEHICLES") == true) and 1.5 or 1.0
+                    local safeMax = math.max(origSpd * passMult, 18)
+                    local debt = tonumber(vehModel:GetAttribute("BudgetDebt")) or 0
+                    local refused = tonumber(vehModel:GetAttribute("StrokesRefused")) or 0
+                    if debt > 0.2 or refused > (State.vehCtrl and State.vehCtrl.lastRefusedCount or 0) then
+                        if State.vehCtrl then State.vehCtrl.lastRefusedCount = refused end
+                        debtBackoffUntil = os.clock() + 0.85
+                    end
+                    if os.clock() < debtBackoffUntil or debt > 0.05 then
+                        targetSpd = math.max(16, safeMax * 0.90)
+                    else
+                        local sharp = State.vehCtrl and State.vehCtrl.sharpTurn
+                        targetSpd = math.min(cfgSpd, sharp and (safeMax * 0.90) or (safeMax * 1.32))
+                    end
+                end
+            end
+
             pcall(function()
                 if vehModel:GetAttribute("Speed") ~= targetSpd then
                     vehModel:SetAttribute("Speed", targetSpd)
@@ -4007,8 +4318,11 @@ local function createPlayerEsp(Compat, State, Scanner)
                 if vehModel:GetAttribute("TurnRate") ~= targetTurn then
                     vehModel:SetAttribute("TurnRate", targetTurn)
                 end
-                if (tonumber(vehModel:GetAttribute("Reverse")) or 0) < 0.7 then
-                    vehModel:SetAttribute("Reverse", 0.7)
+                if (tonumber(vehModel:GetAttribute("Reverse")) or 0) < 0.85 then
+                    vehModel:SetAttribute("Reverse", 0.85)
+                end
+                if isSeated and orig.HeadReach ~= nil and vehModel:GetAttribute("HeadReach") ~= desiredHeadReach then
+                    vehModel:SetAttribute("HeadReach", desiredHeadReach)
                 end
             end)
         elseif vehicleOrigAttrs[vehModel] then
@@ -4018,6 +4332,7 @@ local function createPlayerEsp(Compat, State, Scanner)
                 if orig.Accel ~= nil then vehModel:SetAttribute("Accel", orig.Accel) end
                 if orig.TurnRate ~= nil then vehModel:SetAttribute("TurnRate", orig.TurnRate) end
                 if orig.Reverse ~= nil then vehModel:SetAttribute("Reverse", orig.Reverse) end
+                if orig.HeadReach ~= nil then vehModel:SetAttribute("HeadReach", orig.HeadReach) end
             end)
             vehicleOrigAttrs[vehModel] = nil
         end
@@ -4026,7 +4341,7 @@ local function createPlayerEsp(Compat, State, Scanner)
     local function restoreAllVehicles()
         for m, _ in pairs(vehicleOrigAttrs) do
             if m and m.Parent then
-                applyVehicleModelBoost(m, false)
+                applyVehicleModelBoost(m, false, false)
             end
         end
         table.clear(vehicleOrigAttrs)
@@ -4124,6 +4439,7 @@ local function createPlayerEsp(Compat, State, Scanner)
             Compat.setStatus(State, "No " .. tostring(kind) .. " found")
             return false
         end
+        PE.allowIntentionalExit(1.8)
         hrp.CFrame = targetPart.CFrame * CFrame.new(0, 4, 0)
         pcall(function() hrp.AssemblyLinearVelocity = Vector3.zero end)
         Compat.setStatus(State, "TP -> " .. targetPart.Name)
@@ -4147,67 +4463,76 @@ local function createPlayerEsp(Compat, State, Scanner)
         local char, hrp, hum = Scanner.getRootPart()
         if not char or not hrp or not hum then return end
 
-        -- Track deliberate Spacebar exit so Anti-Eject never traps the user when they want to get out
+        ensureSeatHooks(hum)
+
+        -- Only holding Space >= 0.55s counts as intentional vehicle exit; brief taps/physics never eject you!
+        local spaceDown = false
         if UIS and UIS.IsKeyDown then
-            local okSp, spaceDown = pcall(function() return UIS:IsKeyDown(Enum.KeyCode.Space) end)
-            if okSp and spaceDown then
-                intentionalExitUntil = os.clock() + 1.5
+            local okSp, rSp = pcall(function() return UIS:IsKeyDown(Enum.KeyCode.Space) end)
+            if okSp and rSp then spaceDown = true end
+        end
+        if spaceDown then
+            if not spaceHeldSince then spaceHeldSince = os.clock() end
+            if (os.clock() - spaceHeldSince) >= 0.55 then
+                PE.allowIntentionalExit(1.8)
             end
+        else
+            spaceHeldSince = nil
         end
 
         local seat = Scanner.getCurrentVehicleSeat()
 
-        -- If unexpectedly ejected from vehicle without pressing Spacebar, immediately re-seat!
+        -- If unexpectedly ejected without deliberate Space-hold exit, immediately snap back & re-seat from ANY distance!
         if not seat and lastSeat and State.cfg.vehicle_anti_eject then
             if os.clock() > intentionalExitUntil and lastSeat.Parent and lastSeat.Parent.Parent then
-                local seatDist = (lastSeat.Position - hrp.Position).Magnitude
-                if seatDist <= 28 then
-                    pcall(function()
-                        hum.Jump = false
-                        lastSeat:Sit(hum)
-                    end)
-                    seat = Scanner.getCurrentVehicleSeat() or lastSeat
-                else
-                    lastSeat = nil
-                end
-            elseif os.clock() <= intentionalExitUntil then
+                State.seatLocked = true
+                forceReseat(hrp, hum, lastSeat)
+                seat = Scanner.getCurrentVehicleSeat() or lastSeat
+            else
+                State.seatLocked = false
                 lastSeat = nil
+                setJumpStatesLocked(hum, false)
+                setSeatedCharNoclip(char, false)
             end
         end
 
-        -- Vehicle / Sweeper / Rover Boost (ONLY modify Model attributes that ClientSystems.Vehicles reads — NEVER write VehicleSeat Torque/MaxSpeed or touch SeatWeld!)
+        -- Vehicle / UFO Boost (uses native attributes + suppresses HeadReach cleanly on turbo transit)
         if seat then
             lastSeat = seat
+            State.seatLocked = State.cfg.vehicle_anti_eject == true
             local vehModel = seat.Parent
             if State.cfg.vehicle_boost or State.cfg.auto_100_moon then
                 if vehModel and vehModel:IsA("Model") then
-                    applyVehicleModelBoost(vehModel, true)
+                    applyVehicleModelBoost(vehModel, true, true)
                 end
             elseif vehModel and vehModel:IsA("Model") then
-                applyVehicleModelBoost(vehModel, false)
+                applyVehicleModelBoost(vehModel, false, true)
             end
-            if State.cfg.vehicle_anti_eject then
-                pcall(function()
-                    if Enum and Enum.HumanoidStateType then
-                        hum:SetStateEnabled(Enum.HumanoidStateType.FallingDown, false)
-                        hum:SetStateEnabled(Enum.HumanoidStateType.Ragdoll, false)
-                    end
-                    hum.Jump = false
-                end)
+            if State.cfg.vehicle_anti_eject and os.clock() > intentionalExitUntil then
+                setSeatedCharNoclip(char, true)
+                setJumpStatesLocked(hum, true)
+            else
+                setSeatedCharNoclip(char, false)
+                setJumpStatesLocked(hum, false)
             end
             -- Never touch WalkSpeed, JumpPower, Fly, Noclip, or hrp.CFrame while seated!
             return
-        elseif next(vehicleOrigAttrs) ~= nil and not State.cfg.vehicle_boost and not State.cfg.auto_100_moon then
-            restoreAllVehicles()
+        else
+            State.seatLocked = false
+            setSeatedCharNoclip(char, false)
+            setJumpStatesLocked(hum, false)
+            if next(vehicleOrigAttrs) ~= nil and not State.cfg.vehicle_boost and not State.cfg.auto_100_moon then
+                restoreAllVehicles()
+            end
         end
 
-        -- Also boost parked Sweep The Moon vehicles' Speed attributes preemptively when Vehicle Boost is ON
+        -- Boost parked Sweep The Moon vehicles' TurnRate/Accel/Speed preemptively so specOf() picks them up on sit!
         if State.cfg.vehicle_boost and Workspace then
             local vehFolder = Workspace:FindFirstChild("Vehicles")
             if vehFolder then
                 for _, vm in ipairs(vehFolder:GetChildren()) do
                     if vm:IsA("Model") and vm:GetAttribute("Speed") ~= nil then
-                        applyVehicleModelBoost(vm, true)
+                        applyVehicleModelBoost(vm, true, false)
                     end
                 end
             end
@@ -4497,6 +4822,7 @@ local function createPlayerEsp(Compat, State, Scanner)
     end
 
     function PE.cleanup()
+        PE.allowIntentionalExit(1.0)
         PE.restoreNoclip()
         restoreAllVehicles()
         clearFallbackDrawings()
@@ -5063,10 +5389,11 @@ local function createUI(Compat, State, Actions)
         addSlider(gMov, "WalkSpeed", "walk_speed", 16, 200, 2, "")
         addSlider(gMov, "JumpPower", "jump_power", 30, 180, 5, "")
         addToggle(gMov, "Vehicle Anti-Eject (Stay Seated)", "vehicle_anti_eject")
-        addToggle(gMov, "Vehicle / Rover Boost", "vehicle_boost")
-        addSlider(gMov, "Vehicle MaxSpeed", "vehicle_speed", 20, 250, 5, " st/s")
-        addSlider(gMov, "Vehicle Accel Time (low=fast)", "vehicle_accel", 0.05, 1.5, 0.05, "s")
-        addSlider(gMov, "Vehicle TurnRate", "vehicle_turn", 0.6, 4.5, 0.1, " rad")
+        addToggle(gMov, "Vehicle / UFO Boost", "vehicle_boost")
+        addToggle(gMov, "Safe Sweep Speed (0 Refused)", "vehicle_safe_sweep")
+        addSlider(gMov, "Vehicle MaxSpeed (Transit)", "vehicle_speed", 20, 300, 5, " st/s")
+        addSlider(gMov, "Vehicle Accel Time (low=fast)", "vehicle_accel", 0.04, 1.5, 0.04, "s")
+        addSlider(gMov, "Vehicle TurnRate", "vehicle_turn", 0.6, 8.0, 0.2, " rad")
         addToggle(gMov, "Fly (WASD + Space/Ctrl)", "fly_enabled")
         addSlider(gMov, "Fly Speed", "fly_speed", 20, 250, 5, "")
         addToggle(gMov, "Noclip", "noclip")
@@ -5742,7 +6069,7 @@ local function bootstrap(Modules)
                 local instFps = 1 / dt
                 State.stats.fps = State.stats.fps * 0.9 + instFps * 0.1
             end
-            if State.cfg.sweep_speed_boost or State.cfg.auto_100_moon or State.cfg.speed_enabled or State.cfg.vehicle_boost or State.cfg.fly_enabled or State.cfg.noclip then
+            if State.cfg.sweep_speed_boost or State.cfg.auto_100_moon or State.cfg.speed_enabled or State.cfg.vehicle_boost or State.cfg.vehicle_anti_eject or State.cfg.farm_use_vehicle or State.cfg.fly_enabled or State.cfg.noclip then
                 pcall(PlayerEsp.stepMovement, dt)
             end
 

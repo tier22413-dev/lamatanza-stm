@@ -40,6 +40,34 @@ function M.service(name)
     return M.cloneref(game:GetService(name))
 end
 
+local cachedVehMod = nil
+local lastVehModScan = -99
+
+-- Locates ClientSystems.Vehicles controller table (provides native setDriveOverride / clearDriveOverride / status)
+function M.getVehiclesModule()
+    if type(cachedVehMod) == "table" and type(rawget(cachedVehMod, "setDriveOverride")) == "function" then
+        return cachedVehMod
+    end
+    local now = os.clock()
+    if (now - lastVehModScan) < 2.0 then
+        return nil
+    end
+    lastVehModScan = now
+    if type(getgc) == "function" then
+        local okG, gc = pcall(getgc, true)
+        if okG and type(gc) == "table" then
+            for i = 1, #gc do
+                local v = gc[i]
+                if type(v) == "table" and rawget(v, "name") == "Vehicles" and type(rawget(v, "setDriveOverride")) == "function" then
+                    cachedVehMod = v
+                    return v
+                end
+            end
+        end
+    end
+    return nil
+end
+
 function M.getUiContainers()
     local list = {}
     if type(gethui) == "function" then
@@ -445,9 +473,10 @@ function M.defaultConfig()
         jump_power        = 65,
         vehicle_boost     = true,
         vehicle_anti_eject = true,
-        vehicle_speed     = 65,
-        vehicle_accel     = 0.25,
-        vehicle_turn      = 1.8,
+        vehicle_safe_sweep = true,
+        vehicle_speed     = 120,
+        vehicle_accel     = 0.12,
+        vehicle_turn      = 4.0,
         fly_enabled       = false,
         fly_speed         = 90,
         noclip            = false,
@@ -635,6 +664,12 @@ function M.createState()
         connections = {},
         cleanupFns = {},
         uiApi = nil,
+        seatLocked = false,
+        vehCtrl = {
+            suppressCarve = false,
+            sharpTurn = false,
+            lastRefusedCount = 0,
+        },
     }
 end
 

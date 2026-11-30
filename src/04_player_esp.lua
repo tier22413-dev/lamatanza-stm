@@ -20,22 +20,163 @@ local function createPlayerEsp(Compat, State, Scanner)
     local settingSpeedGuard = false
     local lastSeat = nil
     local intentionalExitUntil = 0
-    local vehicleOrigAttrs = {} -- [Model] = { Speed = num, Accel = num, TurnRate = num, Reverse = num }
+    local spaceHeldSince = nil
+    local debtBackoffUntil = 0
+    local seatNoclipParts = {}
+    local boundSeatHum = nil
+    local seatJumpConn = nil
+    local seatSeatedConn = nil
+    local vehicleOrigAttrs = {} -- [Model] = { Speed = num, Accel = num, TurnRate = num, Reverse = num, HeadReach = num }
 
-    local function applyVehicleModelBoost(vehModel, enable)
+    local function setSeatedCharNoclip(char, active)
+        if active and char then
+            for _, p in ipairs(char:GetDescendants()) do
+                if p:IsA("BasePart") and p.CanCollide then
+                    seatNoclipParts[p] = true
+                    pcall(function() p.CanCollide = false end)
+                end
+            end
+        elseif next(seatNoclipParts) ~= nil then
+            for p, _ in pairs(seatNoclipParts) do
+                if p and p.Parent then
+                    pcall(function() p.CanCollide = true end)
+                end
+            end
+            table.clear(seatNoclipParts)
+        end
+    end
+
+    local function setJumpStatesLocked(hum, locked)
+        if not hum then return end
+        pcall(function()
+            if Enum and Enum.HumanoidStateType then
+                local st = Enum.HumanoidStateType
+                hum:SetStateEnabled(st.Jumping, not locked)
+                hum:SetStateEnabled(st.FallingDown, not locked)
+                hum:SetStateEnabled(st.Ragdoll, not locked)
+                hum:SetStateEnabled(st.GettingUp, not locked)
+                hum:SetStateEnabled(st.PlatformStanding, not locked)
+            end
+            if locked then
+                hum.Jump = false
+            end
+        end)
+    end
+
+    local function forceReseat(hrp, hum, seat)
+        if not hrp or not hum or not seat or not seat.Parent then return false end
+        setJumpStatesLocked(hum, true)
+        pcall(function()
+            seat.Disabled = false
+            hrp.CFrame = seat.CFrame
+            hrp.AssemblyLinearVelocity = Vector3.zero
+            hrp.AssemblyAngularVelocity = Vector3.zero
+            hum.Jump = false
+            seat:Sit(hum)
+        end)
+        return true
+    end
+
+    local function ensureSeatHooks(hum)
+        if hum == boundSeatHum then return end
+        if seatJumpConn then
+            pcall(function() seatJumpConn:Disconnect() end)
+            seatJumpConn = nil
+        end
+        if seatSeatedConn then
+            pcall(function() seatSeatedConn:Disconnect() end)
+            seatSeatedConn = nil
+        end
+        boundSeatHum = hum
+        if hum and type(hum.GetPropertyChangedSignal) == "function" then
+            local okJ, sigJ = pcall(function() return hum:GetPropertyChangedSignal("Jump") end)
+            if okJ and sigJ then
+                seatJumpConn = sigJ:Connect(function()
+                    if not State.running or not State.cfg.vehicle_anti_eject then return end
+                    if lastSeat and os.clock() > intentionalExitUntil and not spaceHeldSince and hum.Jump then
+                        setJumpStatesLocked(hum, true)
+                    end
+                end)
+                Compat.trackConn(State, seatJumpConn)
+            end
+        end
+        if hum and hum.Seated then
+            seatSeatedConn = hum.Seated:Connect(function(active)
+                if active or not State.running or not State.cfg.vehicle_anti_eject then return end
+                if not lastSeat or not lastSeat.Parent or not lastSeat.Parent.Parent then return end
+                if os.clock() <= intentionalExitUntil then return end
+                if spaceHeldSince and (os.clock() - spaceHeldSince) >= 0.55 then return end
+                local _, r = Scanner.getRootPart()
+                if r then
+                    forceReseat(r, hum, lastSeat)
+                    task.defer(function()
+                        if State.running and State.cfg.vehicle_anti_eject and lastSeat and lastSeat.Parent and os.clock() > intentionalExitUntil then
+                            if not Scanner.getCurrentVehicleSeat() then
+                                local _, r2, h2 = Scanner.getRootPart()
+                                if r2 and h2 then forceReseat(r2, h2, lastSeat) end
+                            end
+                        end
+                    end)
+                end
+            end)
+            Compat.trackConn(State, seatSeatedConn)
+        end
+    end
+
+    function PE.allowIntentionalExit(dur)
+        intentionalExitUntil = os.clock() + (dur or 1.8)
+        lastSeat = nil
+        State.seatLocked = false
+        local _, _, hum = Scanner.getRootPart()
+        if hum then setJumpStatesLocked(hum, false) end
+        setSeatedCharNoclip(nil, false)
+    end
+
+    local function applyVehicleModelBoost(vehModel, enable, isSeated)
         if not vehModel or not vehModel:IsA("Model") then return end
         if enable then
             if not vehicleOrigAttrs[vehModel] then
                 vehicleOrigAttrs[vehModel] = {
-                    Speed    = vehModel:GetAttribute("Speed"),
-                    Accel    = vehModel:GetAttribute("Accel"),
-                    TurnRate = vehModel:GetAttribute("TurnRate"),
-                    Reverse  = vehModel:GetAttribute("Reverse"),
+                    Speed     = vehModel:GetAttribute("Speed"),
+                    Accel     = vehModel:GetAttribute("Accel"),
+                    TurnRate  = vehModel:GetAttribute("TurnRate"),
+                    Reverse   = vehModel:GetAttribute("Reverse"),
+                    HeadReach = vehModel:GetAttribute("HeadReach"),
                 }
             end
-            local targetSpd  = math.clamp(tonumber(State.cfg.vehicle_speed) or 65, 16, 300)
-            local targetAcc  = math.clamp(tonumber(State.cfg.vehicle_accel) or 0.25, 0.05, 2.0)
-            local targetTurn = math.clamp(tonumber(State.cfg.vehicle_turn) or 1.8, 0.4, 5.0)
+            local orig = vehicleOrigAttrs[vehModel]
+            local cfgSpd     = math.clamp(tonumber(State.cfg.vehicle_speed) or 120, 16, 300)
+            local targetAcc  = math.clamp(tonumber(State.cfg.vehicle_accel) or 0.12, 0.04, 1.5)
+            local targetTurn = math.clamp(tonumber(State.cfg.vehicle_turn) or 4.0, 0.6, 8.0)
+
+            local targetSpd = cfgSpd
+            local desiredHeadReach = orig.HeadReach
+
+            if isSeated then
+                if State.vehCtrl and State.vehCtrl.suppressCarve then
+                    -- Suppress HeadReach while rocketing across empty ground/Bay so 0 server credit/BudgetDebt is wasted
+                    desiredHeadReach = nil
+                    targetSpd = cfgSpd
+                elseif State.cfg.vehicle_safe_sweep then
+                    local lp = Players and Players.LocalPlayer
+                    local origSpd = tonumber(orig.Speed) or 24
+                    local passMult = (lp and lp:GetAttribute("Pass_FAST_VEHICLES") == true) and 1.5 or 1.0
+                    local safeMax = math.max(origSpd * passMult, 18)
+                    local debt = tonumber(vehModel:GetAttribute("BudgetDebt")) or 0
+                    local refused = tonumber(vehModel:GetAttribute("StrokesRefused")) or 0
+                    if debt > 0.2 or refused > (State.vehCtrl and State.vehCtrl.lastRefusedCount or 0) then
+                        if State.vehCtrl then State.vehCtrl.lastRefusedCount = refused end
+                        debtBackoffUntil = os.clock() + 0.85
+                    end
+                    if os.clock() < debtBackoffUntil or debt > 0.05 then
+                        targetSpd = math.max(16, safeMax * 0.90)
+                    else
+                        local sharp = State.vehCtrl and State.vehCtrl.sharpTurn
+                        targetSpd = math.min(cfgSpd, sharp and (safeMax * 0.90) or (safeMax * 1.32))
+                    end
+                end
+            end
+
             pcall(function()
                 if vehModel:GetAttribute("Speed") ~= targetSpd then
                     vehModel:SetAttribute("Speed", targetSpd)
@@ -46,8 +187,11 @@ local function createPlayerEsp(Compat, State, Scanner)
                 if vehModel:GetAttribute("TurnRate") ~= targetTurn then
                     vehModel:SetAttribute("TurnRate", targetTurn)
                 end
-                if (tonumber(vehModel:GetAttribute("Reverse")) or 0) < 0.7 then
-                    vehModel:SetAttribute("Reverse", 0.7)
+                if (tonumber(vehModel:GetAttribute("Reverse")) or 0) < 0.85 then
+                    vehModel:SetAttribute("Reverse", 0.85)
+                end
+                if isSeated and orig.HeadReach ~= nil and vehModel:GetAttribute("HeadReach") ~= desiredHeadReach then
+                    vehModel:SetAttribute("HeadReach", desiredHeadReach)
                 end
             end)
         elseif vehicleOrigAttrs[vehModel] then
@@ -57,6 +201,7 @@ local function createPlayerEsp(Compat, State, Scanner)
                 if orig.Accel ~= nil then vehModel:SetAttribute("Accel", orig.Accel) end
                 if orig.TurnRate ~= nil then vehModel:SetAttribute("TurnRate", orig.TurnRate) end
                 if orig.Reverse ~= nil then vehModel:SetAttribute("Reverse", orig.Reverse) end
+                if orig.HeadReach ~= nil then vehModel:SetAttribute("HeadReach", orig.HeadReach) end
             end)
             vehicleOrigAttrs[vehModel] = nil
         end
@@ -65,7 +210,7 @@ local function createPlayerEsp(Compat, State, Scanner)
     local function restoreAllVehicles()
         for m, _ in pairs(vehicleOrigAttrs) do
             if m and m.Parent then
-                applyVehicleModelBoost(m, false)
+                applyVehicleModelBoost(m, false, false)
             end
         end
         table.clear(vehicleOrigAttrs)
@@ -163,6 +308,7 @@ local function createPlayerEsp(Compat, State, Scanner)
             Compat.setStatus(State, "No " .. tostring(kind) .. " found")
             return false
         end
+        PE.allowIntentionalExit(1.8)
         hrp.CFrame = targetPart.CFrame * CFrame.new(0, 4, 0)
         pcall(function() hrp.AssemblyLinearVelocity = Vector3.zero end)
         Compat.setStatus(State, "TP -> " .. targetPart.Name)
@@ -186,67 +332,76 @@ local function createPlayerEsp(Compat, State, Scanner)
         local char, hrp, hum = Scanner.getRootPart()
         if not char or not hrp or not hum then return end
 
-        -- Track deliberate Spacebar exit so Anti-Eject never traps the user when they want to get out
+        ensureSeatHooks(hum)
+
+        -- Only holding Space >= 0.55s counts as intentional vehicle exit; brief taps/physics never eject you!
+        local spaceDown = false
         if UIS and UIS.IsKeyDown then
-            local okSp, spaceDown = pcall(function() return UIS:IsKeyDown(Enum.KeyCode.Space) end)
-            if okSp and spaceDown then
-                intentionalExitUntil = os.clock() + 1.5
+            local okSp, rSp = pcall(function() return UIS:IsKeyDown(Enum.KeyCode.Space) end)
+            if okSp and rSp then spaceDown = true end
+        end
+        if spaceDown then
+            if not spaceHeldSince then spaceHeldSince = os.clock() end
+            if (os.clock() - spaceHeldSince) >= 0.55 then
+                PE.allowIntentionalExit(1.8)
             end
+        else
+            spaceHeldSince = nil
         end
 
         local seat = Scanner.getCurrentVehicleSeat()
 
-        -- If unexpectedly ejected from vehicle without pressing Spacebar, immediately re-seat!
+        -- If unexpectedly ejected without deliberate Space-hold exit, immediately snap back & re-seat from ANY distance!
         if not seat and lastSeat and State.cfg.vehicle_anti_eject then
             if os.clock() > intentionalExitUntil and lastSeat.Parent and lastSeat.Parent.Parent then
-                local seatDist = (lastSeat.Position - hrp.Position).Magnitude
-                if seatDist <= 28 then
-                    pcall(function()
-                        hum.Jump = false
-                        lastSeat:Sit(hum)
-                    end)
-                    seat = Scanner.getCurrentVehicleSeat() or lastSeat
-                else
-                    lastSeat = nil
-                end
-            elseif os.clock() <= intentionalExitUntil then
+                State.seatLocked = true
+                forceReseat(hrp, hum, lastSeat)
+                seat = Scanner.getCurrentVehicleSeat() or lastSeat
+            else
+                State.seatLocked = false
                 lastSeat = nil
+                setJumpStatesLocked(hum, false)
+                setSeatedCharNoclip(char, false)
             end
         end
 
-        -- Vehicle / Sweeper / Rover Boost (ONLY modify Model attributes that ClientSystems.Vehicles reads — NEVER write VehicleSeat Torque/MaxSpeed or touch SeatWeld!)
+        -- Vehicle / UFO Boost (uses native attributes + suppresses HeadReach cleanly on turbo transit)
         if seat then
             lastSeat = seat
+            State.seatLocked = State.cfg.vehicle_anti_eject == true
             local vehModel = seat.Parent
             if State.cfg.vehicle_boost or State.cfg.auto_100_moon then
                 if vehModel and vehModel:IsA("Model") then
-                    applyVehicleModelBoost(vehModel, true)
+                    applyVehicleModelBoost(vehModel, true, true)
                 end
             elseif vehModel and vehModel:IsA("Model") then
-                applyVehicleModelBoost(vehModel, false)
+                applyVehicleModelBoost(vehModel, false, true)
             end
-            if State.cfg.vehicle_anti_eject then
-                pcall(function()
-                    if Enum and Enum.HumanoidStateType then
-                        hum:SetStateEnabled(Enum.HumanoidStateType.FallingDown, false)
-                        hum:SetStateEnabled(Enum.HumanoidStateType.Ragdoll, false)
-                    end
-                    hum.Jump = false
-                end)
+            if State.cfg.vehicle_anti_eject and os.clock() > intentionalExitUntil then
+                setSeatedCharNoclip(char, true)
+                setJumpStatesLocked(hum, true)
+            else
+                setSeatedCharNoclip(char, false)
+                setJumpStatesLocked(hum, false)
             end
             -- Never touch WalkSpeed, JumpPower, Fly, Noclip, or hrp.CFrame while seated!
             return
-        elseif next(vehicleOrigAttrs) ~= nil and not State.cfg.vehicle_boost and not State.cfg.auto_100_moon then
-            restoreAllVehicles()
+        else
+            State.seatLocked = false
+            setSeatedCharNoclip(char, false)
+            setJumpStatesLocked(hum, false)
+            if next(vehicleOrigAttrs) ~= nil and not State.cfg.vehicle_boost and not State.cfg.auto_100_moon then
+                restoreAllVehicles()
+            end
         end
 
-        -- Also boost parked Sweep The Moon vehicles' Speed attributes preemptively when Vehicle Boost is ON
+        -- Boost parked Sweep The Moon vehicles' TurnRate/Accel/Speed preemptively so specOf() picks them up on sit!
         if State.cfg.vehicle_boost and Workspace then
             local vehFolder = Workspace:FindFirstChild("Vehicles")
             if vehFolder then
                 for _, vm in ipairs(vehFolder:GetChildren()) do
                     if vm:IsA("Model") and vm:GetAttribute("Speed") ~= nil then
-                        applyVehicleModelBoost(vm, true)
+                        applyVehicleModelBoost(vm, true, false)
                     end
                 end
             end
@@ -536,6 +691,7 @@ local function createPlayerEsp(Compat, State, Scanner)
     end
 
     function PE.cleanup()
+        PE.allowIntentionalExit(1.0)
         PE.restoreNoclip()
         restoreAllVehicles()
         clearFallbackDrawings()
